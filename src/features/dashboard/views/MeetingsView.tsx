@@ -1,6 +1,7 @@
-import { VoiceSignature } from "../components/VoiceSignature";
+import { MeetingInputMeter } from "../../meetings/MeetingInputMeter";
 import { StageProgress } from "../components/StageProgress";
 import { useEffect, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import {
@@ -21,11 +22,18 @@ import {
   RefreshCcw,
   X,
   AudioLines,
+  Download,
 } from "lucide-react";
 import { UsersIcon } from '@heroicons/react/24/outline'
 import { MeetingRecord } from "../../../types";
 import {
   getMeetings,
+  getAsrConnection,
+  CUSTOM_ASR_ID,
+  type ProviderConnection,
+  getMeetingRecordingPath,
+  retryMeetingTranscription,
+  exportMeetingRecording,
   deleteMeeting,
   updateMeeting,
   startMeetingRecording,
@@ -46,7 +54,6 @@ import { SettingIcon } from "../components/SettingIcon";
 import { EmptyState } from "../components/EmptyState";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -111,7 +118,7 @@ function Section({ icon: Icon, title, children }: { icon: typeof ListChecks; tit
 }
 
 // Any "[mm:ss] Label: text" line — labels may be renamed ("Srikar"), not just "Speaker N".
-const SPEAKER_LINE = /^\[(\d{1,2}:\d{2}(?::\d{2})?)\] ([^:]{1,40}): (.*)$/;
+const SPEAKER_LINE = /^\[(\d+:\d{2}(?::\d{2})?)\] ([^:]{1,40}): (.*)$/;
 
 function speakerLabels(text: string): string[] {
   const labels: string[] = [];
@@ -132,7 +139,7 @@ const SPEAKER_COLORS = [
   "text-cyan-400",
 ];
 
-function TranscriptView({ text, autoScroll = false }: { text: string; autoScroll?: boolean }) {
+function TranscriptView({ text, autoScroll = false, seek }: { text: string; autoScroll?: boolean; seek?: (seconds: number) => void }) {
   const boxRef = useRef<HTMLDivElement>(null);
   // While turns stream in during processing, keep the newest one in view.
   useEffect(() => {
@@ -161,7 +168,12 @@ function TranscriptView({ text, autoScroll = false }: { text: string; autoScroll
         const color = SPEAKER_COLORS[Math.max(order.indexOf(speaker), 0) % SPEAKER_COLORS.length];
         return (
           <p key={i} className="text-[12.5px] leading-relaxed text-foreground/70">
-            <span className="font-sans text-[10px] text-muted-foreground/50 tabular-nums mr-2">{ts}</span>
+            {seek ? (
+              <button type="button" aria-label={`Play from ${ts}`} onClick={() => seek(ts.split(":").reduce((seconds, part) => seconds * 60 + Number(part), 0))}
+                className="mr-2 rounded px-1 font-mono text-xs tabular-nums text-steelIce underline underline-offset-2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+                {ts}
+              </button>
+            ) : <span className="mr-2 font-mono text-xs tabular-nums text-muted-foreground">{ts}</span>}
             <span className={cn("font-medium", color)}>{speaker}</span>
             <span className="text-muted-foreground/60"> · </span>
             {content}
@@ -169,6 +181,45 @@ function TranscriptView({ text, autoScroll = false }: { text: string; autoScroll
         );
       })}
     </div>
+  );
+}
+
+function MeetingRecording({ id, player }: { id: string; player: React.RefObject<HTMLAudioElement | null> }) {
+  const [source, setSource] = useState("");
+  const [error, setError] = useState("");
+  const [exporting, setExporting] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    getMeetingRecordingPath(id).then(
+      path => { if (active) setSource(convertFileSrc(path)); },
+      failure => { if (active) setError(String(failure)); },
+    );
+    return () => { active = false; };
+  }, [id]);
+
+  const exportRecording = async () => {
+    setExporting(true);
+    try {
+      if (await exportMeetingRecording(id)) toast.success("Recording exported");
+    } catch (failure) {
+      toast.error(`Could not export recording. ${String(failure)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <Section icon={AudioLines} title="Recording">
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex flex-wrap items-center gap-3">
+        {source && <audio ref={player} controls preload="metadata" src={source} aria-label="Meeting recording"
+          className="min-w-0 flex-1 basis-56" onError={() => setError("Could not play the recording")} />}
+        <Button variant="outline" size="sm" onClick={exportRecording} disabled={exporting}>
+          <Download size={14} /> Export WAV
+        </Button>
+      </div>
+    </Section>
   );
 }
 
@@ -189,13 +240,23 @@ interface Props {
   /// Download status per model id, hoisted in Dashboard and shared with
   /// ModelsView — a meeting can only use an engine that is actually on disk.
   modelStatus: Record<string, ModelState>;
+  onSpeechModels?: () => void;
 }
 
-export function MeetingsView({ modelStatus }: Props) {
+export function MeetingsView({ modelStatus, onSpeechModels }: Props) {
   const [meetings, setMeetings] = useState<MeetingRecord[] | null>(null);
   const [state, setState] = useState<MeetingState>("idle");
   const [elapsed, setElapsed] = useState(0);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<MeetingRecord | null>(null);
+  const player = useRef<HTMLAudioElement>(null);
+
+  const seekRecording = (seconds: number) => {
+    const audio = player.current;
+    if (!audio || audio.error) return;
+    audio.currentTime = seconds;
+    void audio.play().catch(() => toast.error("Could not play the recording"));
+  };
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // Wall-clock start of the current recording — shared source of truth with
   // the HUD's timer, so both show the same elapsed time even if this page
@@ -203,20 +264,25 @@ export function MeetingsView({ modelStatus }: Props) {
   const meetingStartRef = useRef(0);
 
   const [diarize, setDiarize] = useState(false);
+  const [providerSpeakerMode, setProviderSpeakerMode] = useState<"provider" | "diarized-json" | null>(null);
+  const [transcribeTarget, setTranscribeTarget] = useState<MeetingRecord | null>(null);
   const [meetingEngine, setMeetingEngine] = useState<string | null>(null);
+  const [speechProvider, setSpeechProvider] = useState<ProviderConnection | null>(null);
+  const [savingEngine, setSavingEngine] = useState(false);
   const downloadedEngines = ALL_MODEL_IDS.filter((id) => modelStatus[id] === "complete");
 
   // Re-reads settings before writing for the same reason toggleDiarize does:
   // this view holds one field, not the whole object.
   const saveMeetingEngine = async (id: string | null) => {
-    setMeetingEngine(id);
+    setSavingEngine(true);
     try {
       const latest = await getSettings();
       await updateSettings({ ...latest, meeting_engine_id: id });
+      setMeetingEngine(id);
     } catch (e) {
       console.error(e);
-      toast.error("Could not save meeting model");
-    }
+      toast.error(`Could not save meeting model. ${String(e)}`);
+    } finally { setSavingEngine(false); }
   };
 
   const [downloadingDiar, setDownloadingDiar] = useState(false);
@@ -224,6 +290,8 @@ export function MeetingsView({ modelStatus }: Props) {
   // Turns streamed from the diarized pass, shown while the meeting processes.
   // Cleared once the finished record arrives.
   const [partial, setPartial] = useState<string[]>([]);
+  const [retrying, setRetrying] = useState(false);
+  const [retranscribingId, setRetranscribingId] = useState<string | null>(null);
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
   const [speakerCountDialogOpen, setSpeakerCountDialogOpen] = useState(false);
   const [speakerCountInput, setSpeakerCountInput] = useState("");
@@ -247,7 +315,7 @@ export function MeetingsView({ modelStatus }: Props) {
     const title = editTitle.trim() || "Untitled meeting";
     setSavingEdit(true);
     try {
-      await updateMeeting(editingId, title, editTranscript);
+      if (!await updateMeeting(editingId, title, editTranscript)) throw new Error("Meeting no longer exists");
       setMeetings(
         (ms) =>
           ms?.map((x) => (x.id === editingId ? { ...x, title, transcript: editTranscript } : x)) ??
@@ -280,7 +348,7 @@ export function MeetingsView({ modelStatus }: Props) {
     setMeetings((ms) => ms?.map((x) => (x.id === meeting.id ? { ...x, action_items: items } : x)) ?? null);
     
     try {
-      await updateMeetingActionItems(meeting.id, items);
+      if (!await updateMeetingActionItems(meeting.id, items)) throw new Error("Meeting no longer exists");
     } catch (e) {
       setMeetings(current => current?.map(item => item.id === meeting.id ? { ...item, action_items: meeting.action_items } : item) ?? null);
       toast.error("Failed to update action item: " + e);
@@ -292,12 +360,16 @@ export function MeetingsView({ modelStatus }: Props) {
   const renameSpeaker = (oldLabel: string, newName: string) => {
     const name = newName.trim();
     if (!name || name === oldLabel) return;
+    if (name.includes(":") || name.length > 40) {
+      toast.error("Use a speaker name of up to 40 characters without a colon");
+      return;
+    }
     const escaped = oldLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`^(\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\] )${escaped}: `);
+    const re = new RegExp(`^(\\[\\d+:\\d{2}(?::\\d{2})?\\] )${escaped}: `);
     setEditTranscript((t) =>
       t
         .split("\n")
-        .map((line) => line.replace(re, `$1${name}: `))
+        .map((line) => line.replace(re, (_, timestamp: string) => `${timestamp}${name}: `))
         .join("\n")
     );
   };
@@ -317,7 +389,9 @@ export function MeetingsView({ modelStatus }: Props) {
 
   const loadMeetings = () => getMeetings().then(setMeetings).catch(console.error);
 
-  const toggleDiarize = async (checked: boolean) => {
+  const setSpeakerMode = async (mode: string) => {
+    const checked = mode === "local";
+    setDownloadingDiar(true);
     try {
       if (checked) {
         const [seg, emb] = await Promise.all([
@@ -325,25 +399,44 @@ export function MeetingsView({ modelStatus }: Props) {
           isModelDownloaded("diar-embedding"),
         ]);
         if (!seg || !emb) {
-          setDownloadingDiar(true);
           toast.info("Downloading speaker models (~44 MB)…");
           if (!seg) await downloadModel("diar-segmentation");
           if (!emb) await downloadModel("diar-embedding");
-          setDownloadingDiar(false);
         }
       }
       const latest = await getSettings();
-      await updateSettings({ ...latest, diarize_meetings: checked });
+      const providerMode = mode === "provider" || mode === "diarized-json" ? mode : null;
+      await updateSettings({
+        ...latest,
+        diarize_meetings: checked,
+        meeting_provider_speakers: !!providerMode,
+        meeting_diarized_json: providerMode === "diarized-json",
+      });
       setDiarize(checked);
-      if (checked) toast.success("Speaker labels enabled");
+      setProviderSpeakerMode(providerMode);
     } catch (e) {
-      setDownloadingDiar(false);
-      toast.error("Failed to enable speaker labels: " + e);
+      toast.error(`Could not change speaker labels. ${String(e)}`);
+    } finally { setDownloadingDiar(false); }
+  };
+
+  const transcribeRecording = async (id: string) => {
+    setRetrying(true);
+    setRetranscribingId(id);
+    setProgress("");
+    setPartial([]);
+    try {
+      await retryMeetingTranscription(id);
+      setTranscribeTarget(null);
+    } catch (error) {
+      setRetranscribingId(null);
+      toast.error(String(error));
     }
+    finally { setRetrying(false); }
   };
 
   useEffect(() => {
     loadMeetings();
+    getAsrConnection().then(setSpeechProvider).catch(console.error);
     getMeetingStartMs().then((ms) => {
       if (ms) {
         meetingStartRef.current = ms;
@@ -353,28 +446,27 @@ export function MeetingsView({ modelStatus }: Props) {
     getSettings()
       .then((s) => {
         setDiarize(s.diarize_meetings);
+        setProviderSpeakerMode(s.meeting_provider_speakers ? (s.meeting_diarized_json ? "diarized-json" : "provider") : null);
         setMeetingEngine(s.meeting_engine_id);
       })
       .catch(console.error);
 
     const unlistenState = listen<string>("patter://meeting_state", (e) => {
       const s = e.payload;
-      if (s.startsWith("error:")) {
-        toast.error("Meeting failed: " + s.slice(6).trim());
+      setProgress("");
+      if (s.startsWith("error:") || s === "idle") {
+        if (s.startsWith("error:")) toast.error(s.slice(6).trim());
         setState("idle");
+        setPartial([]);
+        setRegeneratingId(null);
+        setRetranscribingId(null);
       } else {
         if (s === "recording") meetingStartRef.current = Date.now();
-        setProgress("");
         setState(s as MeetingState);
       }
     });
-    const unlistenUpdated = listen("patter://meetings_updated", () => {
-      loadMeetings();
-      setProgress("");
-      setPartial([]);
-      setRegeneratingId(null);
-      toast.success("Meeting notes ready");
-    });
+    const unlistenUpdated = listen("patter://meetings_updated", loadMeetings);
+    const unlistenWarnings = listen<string>("patter://meeting_warning", event => toast.warning(event.payload));
     const unlistenProgress = listen<string>("patter://meeting_progress", (e) => {
       setProgress(e.payload);
     });
@@ -392,6 +484,7 @@ export function MeetingsView({ modelStatus }: Props) {
     return () => {
       unlistenState.then((fn) => fn());
       unlistenUpdated.then((fn) => fn());
+      unlistenWarnings.then((fn) => fn());
       unlistenProgress.then((fn) => fn());
       unlistenPartial.then((fn) => fn());
     };
@@ -440,9 +533,14 @@ export function MeetingsView({ modelStatus }: Props) {
   };
 
   const confirmSpeakerCount = () => {
-    const n = parseInt(speakerCountInput, 10);
+    const value = speakerCountInput.trim();
+    const count = Number(value);
+    if (value && (!Number.isInteger(count) || count < 1 || count > 20)) {
+      toast.error("Enter a whole number between 1 and 20");
+      return;
+    }
     setSpeakerCountDialogOpen(false);
-    handleStop(Number.isFinite(n) && n > 0 ? n : undefined);
+    handleStop(value ? count : undefined);
   };
 
   const handleCancel = async () => {
@@ -450,7 +548,9 @@ export function MeetingsView({ modelStatus }: Props) {
       await cancelMeetingRecording();
       setState("idle");
       setProgress("");
-      toast.info("Meeting cancelled");
+      setPartial([]);
+      setRetranscribingId(null);
+      toast.info(state === "recording" ? "Recording discarded" : "Processing cancelled");
     } catch (e) {
       toast.error(String(e));
     }
@@ -460,31 +560,23 @@ export function MeetingsView({ modelStatus }: Props) {
     try {
       await deleteMeeting(id);
       setMeetings((m) => m?.filter((x) => x.id !== id) ?? null);
+      setDeleteTarget(null);
     } catch (e) {
       toast.error("Failed to delete: " + e);
     }
   };
 
-  const processing = state === "transcribing" || state === "summarizing";
+  const processing = state === "transcribing" || state === "summarizing" || !!retranscribingId;
+  const retranscriptionStatus = progress || (state === "summarizing" ? "Generating notes…" : "Transcribing recording…");
+  const speakerMode = meetingEngine === CUSTOM_ASR_ID && providerSpeakerMode ? providerSpeakerMode : diarize ? "local" : "off";
 
-  const headerAction =
+  const headerAction = retranscribingId ? undefined :
     state === "recording" ? (
-      <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2 rounded-full border border-red-500/20 bg-red-500/5 px-3.5 py-1.5">
-          <VoiceSignature />
-          <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse" />
-          <span className="font-sans text-[13px] text-foreground/80 tabular-nums">{formatElapsed(elapsed)}</span>
-        </div>
+      <div className="flex flex-wrap items-center gap-2">
         <Button variant="destructive" className="rounded-full" onClick={handleStopClick}>
           <Square size={14} /> Stop &amp; Process
         </Button>
-        <button
-          onClick={handleCancel}
-          className="text-muted-foreground/60 hover:text-destructive transition-colors p-1.5"
-          title="Cancel — discard without processing"
-        >
-          <X size={16} />
-        </button>
+        <Button variant="ghost" onClick={handleCancel}>Discard recording</Button>
       </div>
     ) : processing ? (
       <div className="flex items-center gap-2 rounded-full border border-steel/20 bg-steel/5 px-3.5 py-2 text-[13px] text-foreground/80">
@@ -493,7 +585,7 @@ export function MeetingsView({ modelStatus }: Props) {
         <button
           onClick={handleCancel}
           className="text-muted-foreground/60 hover:text-destructive transition-colors -mr-1"
-          title="Cancel processing"
+          title="Cancel processing and keep the recording"
         >
           <X size={14} />
         </button>
@@ -508,9 +600,25 @@ export function MeetingsView({ modelStatus }: Props) {
     <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500 pb-10">
       <PageHeader
         title="Meetings"
-        description="Record a meeting from your mic, get transcript, minutes, decisions, and to-dos."
+        description="Record from your microphone, replay the audio, and review transcripts and notes."
         action={headerAction}
       />
+
+      {state === "recording" && (
+        <section aria-label="Meeting recording" className="surface-raised flex flex-wrap items-center justify-between gap-x-8 gap-y-4 rounded-xl border border-red-500/25 px-5 py-4">
+          <div>
+            <h2 className="flex items-center gap-2 text-sm font-medium">
+              <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-red-500" />
+              Recording meeting
+            </h2>
+            <time className="mt-1 block font-mono text-2xl leading-none tabular-nums">{formatElapsed(elapsed)}</time>
+          </div>
+          <div className="space-y-1">
+            <p className="text-xs text-muted-foreground">Microphone input</p>
+            <MeetingInputMeter />
+          </div>
+        </section>
+      )}
 
       {meetings && meetings.length > 0 && (
         <div className="relative">
@@ -527,19 +635,30 @@ export function MeetingsView({ modelStatus }: Props) {
 
       <div className="flex items-center justify-between surface-raised rounded-xl p-4">
         <div className="flex items-center gap-3">
-          <SettingIcon icon={User} active={diarize} />
+          <SettingIcon icon={User} active={speakerMode !== "off"} />
           <div>
             <p className="text-[13px] font-medium text-foreground/90">Speaker labels</p>
             <p className="text-[11px] text-muted-foreground">
-              Label who said what ("Speaker 1: …") — slower processing, on-device
+              {speakerMode === "diarized-json" ? "Request speaker IDs and timestamps from compatible servers such as oMLX."
+                : speakerMode === "provider" ? "Use the speaker details returned by the provider."
+                : speakerMode === "local" ? "Detect speakers on this device and transcribe each turn separately."
+                  : "Transcribe with surrounding context and omit speaker labels."}
             </p>
           </div>
         </div>
-        {downloadingDiar ? (
-          <Loader2 size={16} className="animate-spin text-steelIce" />
-        ) : (
-          <Switch checked={diarize} onCheckedChange={toggleDiarize} />
-        )}
+        <Select value={speakerMode} disabled={downloadingDiar || savingEngine || state !== "idle"} onValueChange={setSpeakerMode}>
+          <SelectTrigger aria-label="Speaker labels" className="w-48 shrink-0">
+            {downloadingDiar ? <Loader2 size={16} className="animate-spin" /> : <SelectValue />}
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="off">Off</SelectItem>
+            <SelectItem value="local">On-device</SelectItem>
+            {meetingEngine === CUSTOM_ASR_ID && <>
+              <SelectItem value="provider">From speech provider</SelectItem>
+              <SelectItem value="diarized-json">Provider (diarized JSON)</SelectItem>
+            </>}
+          </SelectContent>
+        </Select>
       </div>
 
       <div className="flex items-center justify-between surface-raised rounded-xl p-4">
@@ -548,20 +667,27 @@ export function MeetingsView({ modelStatus }: Props) {
           <div>
             <p className="text-[13px] font-medium text-foreground/90">Meeting speech model</p>
             <p className="text-[11px] text-muted-foreground">
-              Transcribes the recording — a meeting is a batch job, so a slower, more accurate model costs you nothing live
+              {meetingEngine === CUSTOM_ASR_ID
+                ? "Sends meeting audio to the custom provider."
+                : downloadedEngines.length ? "Transcribes meeting audio on this device."
+                  : "Choose a speech model to transcribe. Patter can still save the recording."}
             </p>
           </div>
         </div>
         <Select
           value={meetingEngine ?? "same"}
-          disabled={!downloadedEngines.length}
+          disabled={savingEngine || state !== "idle"}
           onValueChange={(val) => saveMeetingEngine(val === "same" ? null : val)}
         >
-          <SelectTrigger className="w-48 bg-background border-foreground/10 text-[13px] text-foreground/80 focus-visible:ring-focus truncate disabled:opacity-50">
-            <SelectValue placeholder="Same as dictation" />
+          <SelectTrigger aria-label="Meeting speech model" className="w-48 bg-background border-foreground/10 text-[13px] text-foreground/80 focus-visible:ring-focus truncate disabled:opacity-50">
+            <SelectValue placeholder="Default local model" />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="same">Same as dictation</SelectItem>
+            <SelectItem value="same">Default local model</SelectItem>
+            {(speechProvider || meetingEngine === CUSTOM_ASR_ID) &&
+              <SelectItem value={CUSTOM_ASR_ID} disabled={!speechProvider}>{speechProvider ? `Custom · ${speechProvider.model}` : "Custom provider unavailable"}</SelectItem>}
+            {meetingEngine && meetingEngine !== CUSTOM_ASR_ID && !downloadedEngines.includes(meetingEngine) &&
+              <SelectItem value={meetingEngine} disabled>{MODEL_NAMES[meetingEngine] ?? meetingEngine} (unavailable)</SelectItem>}
             {downloadedEngines.map((id) => (
               <SelectItem key={id} value={id}>{MODEL_NAMES[id] ?? id}</SelectItem>
             ))}
@@ -569,17 +695,23 @@ export function MeetingsView({ modelStatus }: Props) {
         </Select>
       </div>
 
+      {onSpeechModels && (
+        <Button variant="link" size="sm" className="-mt-3 px-1" onClick={onSpeechModels}>
+          {speechProvider ? "Manage speech provider" : "Set up a custom speech provider"}
+        </Button>
+      )}
+
       {meetings !== null && meetings.length === 0 && state === "idle" && !processing && (
         <EmptyState
           icon={UsersIcon}
           voice
           title="No meetings yet"
-          description="Hit Record Meeting when your meeting starts. When you stop, Patter transcribes it and generates notes with your local Ollama model."
+          description="Start a recording when your meeting begins. Patter saves the audio and transcribes it when you stop."
         />
       )}
 
       <div className="flex flex-col gap-3">
-        {processing && !regeneratingId && (
+        {processing && !regeneratingId && !retranscribingId && (
           <div className="group rounded-xl border border-border bg-foreground/[0.015] px-5 py-4">
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0 flex-1 space-y-2">
@@ -602,6 +734,7 @@ export function MeetingsView({ modelStatus }: Props) {
         )}
         {sortedMeetings?.map((m) => {
           const expanded = expandedId === m.id;
+          const retranscribing = retranscribingId === m.id;
           const hasNotes = m.summary || m.minutes.length > 0 || m.decisions.length > 0 || m.action_items.length > 0;
           return (
             <div
@@ -609,6 +742,7 @@ export function MeetingsView({ modelStatus }: Props) {
               className="group rounded-xl border border-border bg-foreground/[0.015] transition-colors hover:bg-foreground/[0.03]"
             >
               <button
+                aria-expanded={expanded}
                 onClick={() => setExpandedId(expanded ? null : m.id)}
                 className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left cursor-pointer"
               >
@@ -618,6 +752,10 @@ export function MeetingsView({ modelStatus }: Props) {
                     {formatDate(m.timestamp_ms)} · {formatDuration(m.duration_seconds)}
                     {!hasNotes && " · transcript only"}
                   </p>
+                  {retranscribing && !expanded && <span role="status" className="mt-1 inline-flex items-center gap-2 text-xs text-muted-foreground">
+                    <Loader2 size={13} className="animate-spin text-steelIce" aria-hidden />
+                    {retranscriptionStatus}
+                  </span>}
                 </div>
                 <ChevronDown
                   size={16}
@@ -627,6 +765,7 @@ export function MeetingsView({ modelStatus }: Props) {
 
               {expanded && (
                 <div className="meeting-document space-y-7 border-t border-border/60 px-5 py-6 sm:px-7">
+                  {m.has_recording && <MeetingRecording key={m.id} id={m.id} player={player} />}
                   {regeneratingId === m.id ? (
                     <div className="space-y-6">
                       <div className="flex items-center gap-2 text-[13px] text-muted-foreground bg-foreground/[0.02] px-3 py-1.5 rounded-full border border-border w-fit">
@@ -709,6 +848,8 @@ export function MeetingsView({ modelStatus }: Props) {
                                 <input
                                   key={label}
                                   defaultValue={label}
+                                  maxLength={40}
+                                  aria-label={`Rename ${label}`}
                                   onKeyDown={(e) => {
                                     if (e.key === "Enter") renameSpeaker(label, e.currentTarget.value);
                                   }}
@@ -747,15 +888,40 @@ export function MeetingsView({ modelStatus }: Props) {
                     </Section>
                   ) : (
                     <Section icon={MessagesSquare} title="Transcript">
-                      <TranscriptView text={m.transcript} />
+                      {retranscribing && <div className="space-y-3 rounded-lg border border-border p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span role="status" className="inline-flex items-center gap-2 text-sm text-muted-foreground">
+                            <Loader2 size={14} className="animate-spin text-steelIce" aria-hidden />
+                            {retranscriptionStatus}
+                          </span>
+                          <Button variant="outline" size="sm" onClick={handleCancel} disabled={retrying}>Cancel processing</Button>
+                        </div>
+                        {partial.some(Boolean) && <div>
+                          <p className="mb-1 text-xs text-muted-foreground">New transcript preview</p>
+                          <TranscriptView text={partial.filter(Boolean).join("\n")} autoScroll />
+                        </div>}
+                      </div>}
+                      {m.transcript.trim() ? <TranscriptView text={m.transcript} seek={m.has_recording ? seekRecording : undefined} />
+                        : <div className="space-y-2">
+                          <p className="text-sm text-muted-foreground">{retranscribing ? "Waiting for the transcript…" : "This meeting has no transcript."}</p>
+                          {m.has_recording && state === "idle" && <Button size="sm" variant="outline" disabled={retrying || savingEngine} onClick={() => void transcribeRecording(m.id)}>
+                            <RefreshCcw size={14} /> Transcribe recording
+                          </Button>}
+                        </div>}
                     </Section>
                   )}
                   {editingId !== m.id && (
-                  <div className="flex justify-end gap-2">
+                  <div className="flex flex-wrap justify-end gap-2">
+                    {m.has_recording && !!m.transcript.trim() && <Button variant="ghost" size="sm"
+                      disabled={state !== "idle" || retrying || savingEngine || downloadingDiar}
+                      onClick={() => setTranscribeTarget(m)}>
+                      <RefreshCcw size={14} /> Re-transcribe
+                    </Button>}
                     <Button
                       variant="ghost"
                       size="sm"
                       className="text-muted-foreground"
+                      disabled={processing}
                       onClick={() => startEdit(m)}
                     >
                       <Pencil size={14} /> Edit
@@ -772,7 +938,7 @@ export function MeetingsView({ modelStatus }: Props) {
                           setRegeneratingId(null);
                         });
                       }}
-                      disabled={processing}
+                      disabled={processing || !m.transcript.trim()}
                     >
                       <RefreshCcw size={14} /> Regenerate Notes
                     </Button>
@@ -791,7 +957,8 @@ export function MeetingsView({ modelStatus }: Props) {
                       variant="ghost"
                       size="sm"
                       className="text-muted-foreground hover:text-destructive hover:bg-destructive/10"
-                      onClick={() => handleDelete(m.id)}
+                      disabled={processing}
+                      onClick={() => setDeleteTarget(m)}
                     >
                       <Trash2 size={14} /> Delete meeting
                     </Button>
@@ -806,6 +973,37 @@ export function MeetingsView({ modelStatus }: Props) {
         })}
       </div>
 
+      <Dialog open={!!deleteTarget} onOpenChange={open => { if (!open) setDeleteTarget(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete this meeting?</DialogTitle>
+            <DialogDescription>
+              This removes {deleteTarget?.has_recording ? "the recording, transcript, and notes" : "the transcript and notes"} from Patter.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleteTarget(null)}>Cancel</Button>
+            <Button variant="destructive" onClick={() => { if (deleteTarget) void handleDelete(deleteTarget.id); }}>Delete meeting</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!transcribeTarget} onOpenChange={open => { if (!open && !retrying) setTranscribeTarget(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Re-transcribe this recording?</DialogTitle>
+            <DialogDescription>
+              Patter will use your selected meeting speech model and replace the transcript after success. Your notes are kept. You can regenerate them after reviewing the new transcript.
+              {meetingEngine === CUSTOM_ASR_ID && " Audio will be sent to your custom speech provider."}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" disabled={retrying} onClick={() => setTranscribeTarget(null)}>Cancel</Button>
+            <Button disabled={retrying} onClick={() => { if (transcribeTarget) void transcribeRecording(transcribeTarget.id); }}>Re-transcribe</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={speakerCountDialogOpen} onOpenChange={setSpeakerCountDialogOpen}>
         <DialogContent>
           <DialogHeader>
@@ -817,6 +1015,8 @@ export function MeetingsView({ modelStatus }: Props) {
           <input
             type="number"
             min={1}
+            max={20}
+            aria-label="Number of speakers"
             autoFocus
             value={speakerCountInput}
             onChange={(e) => setSpeakerCountInput(e.target.value)}

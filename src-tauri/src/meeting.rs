@@ -1,13 +1,26 @@
 use crate::audio::capture::resample_linear;
+use crate::asr::compatible;
+use crate::compatible_llm::Connection;
 use crate::db;
-use crate::state::{AppState, AudioCommand};
+use crate::state::{AppState, AudioCommand, CAPTURE_CONTROL};
 use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
-const WHISPER_SAMPLE_RATE: u32 = 16_000;
+use crate::meeting_audio::SAMPLE_RATE as WHISPER_SAMPLE_RATE;
+use std::sync::{atomic::AtomicBool, Mutex};
+
+static PROCESSING: AtomicBool = AtomicBool::new(false);
+
+struct Processing;
+
+impl Drop for Processing {
+    fn drop(&mut self) {
+        PROCESSING.store(false, Ordering::SeqCst);
+    }
+}
 
 fn buffer_path(app: &tauri::AppHandle) -> std::path::PathBuf {
     app.path()
@@ -52,17 +65,22 @@ fn log_drain(took: usize, left: usize, cap: usize, channels: usize, src_rate: u3
 /// file lock so concurrent drains can't interleave chunks out of order.
 /// ponytail: per-chunk linear resampling leaves a one-sample seam every
 /// drain; inaudible to ASR at 16 kHz.
-fn drain_captured(app: &tauri::AppHandle) {
+fn drain_captured(app: &tauri::AppHandle, session_id: u64) {
     let state = app.state::<AppState>();
     let channels = (state.device_config.lock().unwrap().channels() as usize).max(1);
     let src_rate = state.device_config.lock().unwrap().sample_rate().0;
 
     let mut file_lock = state.meeting_file.lock().unwrap();
+    if state.meeting_session_id.load(Ordering::SeqCst) != session_id {
+        return;
+    }
     let Some(file) = file_lock.as_mut() else {
         return;
     };
+    let captured = state.meeting_captured.lock().unwrap().clone();
+    let Some(captured) = captured else { return };
     let (chunk, left, cap): (Vec<f32>, usize, usize) = {
-        let mut raw = state.meeting_captured.lock().unwrap();
+        let mut raw = captured.lock().unwrap();
         let take = raw.len() - raw.len() % channels;
         if take == 0 {
             return;
@@ -122,10 +140,12 @@ fn read_buffer_f32(path: &std::path::Path) -> std::io::Result<Vec<f32>> {
 /// the log-mel floor. Both wreck ASR *and* the speaker embeddings diarization
 /// clusters on.
 fn normalize_for_asr(audio: Vec<f32>) -> Vec<f32> {
-    let mut audio: Vec<f32> = audio
-        .into_iter()
-        .map(|s| if s.is_finite() { s } else { 0.0 })
-        .collect();
+    let mut audio = audio;
+    for sample in &mut audio {
+        if !sample.is_finite() {
+            *sample = 0.0;
+        }
+    }
     let peak = audio.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
     if peak > 1.0 {
         println!("[meeting] normalizing, peak was {}", peak);
@@ -146,7 +166,27 @@ fn normalize_for_asr(audio: Vec<f32>) -> Vec<f32> {
     audio
 }
 
+/// Measure only samples delivered since the last meter tick. Silence is a
+/// valid level, while a stalled stream produces no reading at all.
+fn meeting_input_db(samples: &[f32], cursor: &mut usize) -> Option<f32> {
+    let start = (*cursor).max(samples.len().saturating_sub(8192));
+    if start >= samples.len() {
+        return None;
+    }
+    *cursor = samples.len();
+    let samples = &samples[start..];
+    let power = samples.iter().filter(|sample| sample.is_finite())
+        .map(|sample| sample.clamp(-1.0, 1.0).powi(2))
+        .sum::<f32>() / samples.len() as f32;
+    Some(10.0 * power.max(1e-6).log10())
+}
+
 pub fn start_meeting(app: &tauri::AppHandle) -> Result<(), String> {
+    crate::recording::reposition_hud_to_cursor(app);
+    let guard = CAPTURE_CONTROL.lock().unwrap();
+    if PROCESSING.load(Ordering::SeqCst) {
+        return Err("Wait for the current meeting job to finish".into());
+    }
     let state = app.state::<AppState>();
 
     if state.is_recording.load(Ordering::SeqCst) {
@@ -156,11 +196,13 @@ pub fn start_meeting(app: &tauri::AppHandle) -> Result<(), String> {
         return Err("Meeting recording already in progress".to_string());
     }
 
-    crate::recording::reposition_hud_to_cursor(app);
-
     let settings = state.settings.lock().unwrap().clone();
-    state.meeting_session_id.fetch_add(1, Ordering::SeqCst);
-    *state.meeting_captured.lock().unwrap() = Vec::new();
+    *state.meeting_asr.lock().unwrap() = compatible::selected(
+        &db::Db::new(app),
+        settings.meeting_engine_id.as_deref() == Some(compatible::ID),
+    );
+    let session_id = state.meeting_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+    let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
     let path = buffer_path(app);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -171,11 +213,14 @@ pub fn start_meeting(app: &tauri::AppHandle) -> Result<(), String> {
 
     if state
         .audio_tx
-        .send(AudioCommand::Start(state.meeting_captured.clone(), settings.microphone))
+        .send(AudioCommand::Start(captured.clone(), settings.microphone))
         .is_err()
     {
+        *state.meeting_file.lock().unwrap() = None;
+        let _ = std::fs::remove_file(&path);
         return Err("Audio thread unavailable".to_string());
     }
+    *state.meeting_captured.lock().unwrap() = Some(captured.clone());
     state.is_meeting_recording.store(true, Ordering::SeqCst);
     let start_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -186,46 +231,57 @@ pub fn start_meeting(app: &tauri::AppHandle) -> Result<(), String> {
     DRAINS.store(0, Ordering::SeqCst);
     DRAINED.store(0, Ordering::SeqCst);
 
-    // Compact the raw buffer every couple of seconds for the whole recording.
+    let _ = app.emit("patter://meeting_state", "recording");
+
+    // Measure input at 10 Hz and keep the existing two-second disk drain.
     let app_handle = app.clone();
     thread::spawn(move || {
-        while app_handle
-            .state::<AppState>()
-            .is_meeting_recording
-            .load(Ordering::SeqCst)
-        {
-            thread::sleep(Duration::from_secs(2));
-            drain_captured(&app_handle);
+        let state = app_handle.state::<AppState>();
+        let active = || state.is_meeting_recording.load(Ordering::SeqCst)
+            && state.meeting_session_id.load(Ordering::SeqCst) == session_id;
+        let mut last_drain = Instant::now();
+        let mut cursor = 0;
+        while active() {
+            thread::sleep(Duration::from_millis(100));
+            if !active() { break; }
+            let level = meeting_input_db(&captured.lock().unwrap(), &mut cursor);
+            if let Some(level) = level {
+                let _ = app_handle.emit("patter://meeting_input_db", level);
+            }
+            if last_drain.elapsed() >= Duration::from_secs(2) {
+                drain_captured(&app_handle, session_id);
+                cursor = 0;
+                last_drain = Instant::now();
+            }
         }
-        // Only reachable once recording stops. A panic inside `drain_captured`
-        // unwinds past this instead, killing the loop silently and letting the
-        // capture buffer grow for the rest of the meeting — so the absence of
-        // this line in the log is itself the diagnosis.
         eprintln!(
             "[meeting] drain loop exited cleanly after {} drains",
             DRAINS.load(Ordering::SeqCst)
         );
     });
 
-    let _ = app.emit("patter://meeting_state", "recording");
+    drop(guard);
     crate::tray::refresh(app);
     Ok(())
 }
 
 /// Cancels a meeting in progress: while still capturing, discards the buffer
 /// immediately (no transcription); once stopped, flags the running pipeline
-/// to bail at its next checkpoint instead of saving.
+/// to bail at its next checkpoint. Stopped recordings are kept.
 pub fn cancel_meeting(app: &tauri::AppHandle) -> Result<(), String> {
+    let guard = CAPTURE_CONTROL.lock().unwrap();
     let state = app.state::<AppState>();
 
     if state.is_meeting_recording.load(Ordering::SeqCst) {
         state.is_meeting_recording.store(false, Ordering::SeqCst);
         let _ = state.audio_tx.send(AudioCommand::Stop);
         *state.meeting_file.lock().unwrap() = None;
-        *state.meeting_captured.lock().unwrap() = Vec::new();
+        state.meeting_captured.lock().unwrap().take();
+        *state.meeting_asr.lock().unwrap() = Ok(None);
         let _ = std::fs::remove_file(buffer_path(app));
-        crate::tray::refresh(app);
         let _ = app.emit("patter://meeting_state", "idle");
+        drop(guard);
+        crate::tray::refresh(app);
         return Ok(());
     }
 
@@ -234,235 +290,314 @@ pub fn cancel_meeting(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks the cancellation flag; if set, resets it, emits idle, and returns
-/// true so the caller can bail out of the pipeline without saving.
+/// Checks whether the current job is still allowed to publish its results.
 fn bail_if_cancelled(app: &tauri::AppHandle, session_id: u64) -> bool {
     let state = app.state::<AppState>();
     state.meeting_session_id.load(Ordering::SeqCst) != session_id
 }
 
 pub fn stop_meeting(app: &tauri::AppHandle, num_speakers: Option<i32>) -> Result<(), String> {
+    let guard = CAPTURE_CONTROL.lock().unwrap();
     let state = app.state::<AppState>();
-
     if !state.is_meeting_recording.load(Ordering::SeqCst) {
-        return Err("No meeting recording in progress".to_string());
+        return Err("No meeting recording in progress".into());
     }
-    state.is_meeting_recording.store(false, Ordering::SeqCst);
-    let _ = state.audio_tx.send(AudioCommand::Stop);
-    crate::tray::refresh(app);
+    if num_speakers.is_some_and(|count| !(1..=20).contains(&count)) {
+        return Err("Enter a speaker count between 1 and 20".into());
+    }
 
-    // Final drain of whatever the loop hasn't picked up yet, then close the
-    // buffer file and read it back for transcription.
-    drain_captured(app);
+    let session_id = state.meeting_session_id.load(Ordering::SeqCst);
+    let (stopped, wait) = std::sync::mpsc::channel();
+    if state.audio_tx.send(AudioCommand::StopMeeting(stopped)).is_ok() {
+        let _ = wait.recv_timeout(Duration::from_millis(500));
+    }
+    drain_captured(app, session_id);
     *state.meeting_file.lock().unwrap() = None;
-    *state.meeting_captured.lock().unwrap() = Vec::new();
+    state.meeting_captured.lock().unwrap().take();
+    state.is_meeting_recording.store(false, Ordering::SeqCst);
+
+    let speech = std::mem::replace(&mut *state.meeting_asr.lock().unwrap(), Ok(None));
+    let timestamp_ms = state.meeting_start_ms.load(Ordering::SeqCst);
+    let id = format!("recording-{}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let path = buffer_path(app);
-    let audio = read_buffer_f32(&path).unwrap_or_default();
-    let _ = std::fs::remove_file(&path);
-    if audio.is_empty() {
+    let raw_path = path.with_file_name(format!("{id}.f32"));
+    if let Err(error) = std::fs::rename(&path, &raw_path) {
+        let message = format!("Could not finalize the meeting buffer: {error}");
         let _ = app.emit("patter://meeting_state", "idle");
-        return Err("No audio captured".to_string());
+        drop(guard);
+        crate::tray::refresh(app);
+        return Err(message);
     }
 
-    let meeting_session_id = state.meeting_session_id.load(Ordering::SeqCst);
-    let engine_arc = state.engine.clone();
+    let db = db::Db::new(app);
+    let settings = state.settings.lock().unwrap().clone();
     let app_handle = app.clone();
-
+    PROCESSING.store(true, Ordering::SeqCst);
+    let _ = app.emit("patter://meeting_state", "transcribing");
+    drop(guard);
+    crate::tray::refresh(app);
     thread::spawn(move || {
-        let _ = app_handle.emit("patter://meeting_state", "transcribing");
+        let _processing = Processing;
+        let cancelled = || bail_if_cancelled(&app_handle, session_id);
+        let notify_error = |message: &str| {
+            if !cancelled() {
+                let _ = app_handle.emit("patter://meeting_state", format!("error: {message}"));
+            }
+        };
+        let raw = match read_buffer_f32(&raw_path) {
+            Ok(raw) if !raw.is_empty() => raw,
+            Ok(_) => {
+                let _ = std::fs::remove_file(&raw_path);
+                notify_error("No audio captured");
+                return;
+            }
+            Err(error) => {
+                notify_error(&format!("Could not read the capture. The buffer was retained as {id}.f32 ({error})"));
+                return;
+            }
+        };
 
+        let audio = normalize_for_asr(raw);
         let duration_seconds = audio.len() as f32 / WHISPER_SAMPLE_RATE as f32;
-        if audio.len() < WHISPER_SAMPLE_RATE as usize {
-            let _ = app_handle.emit("patter://meeting_state", "error: audio too short");
+        let audio_path = db.meeting_recording_path(&id).unwrap();
+        if let Err(error) = crate::meeting_audio::save(&audio_path, &audio) {
+            notify_error(&format!("Could not save WAV. The buffer was retained as {id}.f32 ({error})"));
             return;
         }
-
-        let settings = app_handle.state::<AppState>().settings.lock().unwrap().clone();
-        let language = settings.language;
-        // The dictionary, same as dictation uses (recording.rs:334). Meetings are
-        // where jargon and proper nouns actually concentrate, so withholding it
-        // here was backwards. Whisper takes it as an initial prompt; Parakeet
-        // ignores the argument.
-        // Cloned, not moved: used again as the dictionary note in summarization,
-        // which is the only place the engines that ignore this prompt see it.
-        let prompt = settings.custom_prompt.clone();
-        let prompt = if prompt.trim().is_empty() { None } else { Some(prompt) };
-
-        // A meeting can transcribe with a different engine from dictation.
-        //
-        // Loaded as its own instance rather than swapped into `state.engine`:
-        // swapping would hand dictation the meeting's model for the length of
-        // the job, which is exactly what the per-turn lock in
-        // `diarize_and_transcribe` exists to avoid. Loaded on demand and
-        // dropped when the pipeline ends, so a second set of weights is only
-        // resident while it is being used — a meeting already waits minutes at
-        // stop, so one model load is noise against that.
-        //
-        // Falling back to the active engine on failure keeps a bad setting from
-        // costing the user their recording.
-        let active_id = app_handle
-            .state::<AppState>()
-            .active_engine_id
-            .lock()
-            .unwrap()
-            .clone();
-        let engine_arc = match settings.meeting_engine_id.as_deref() {
-            Some(id) if Some(id) != active_id.as_deref() => {
-                let _ = app_handle.emit("patter://meeting_progress", format!("Loading {}…", id));
-                let mm = &app_handle.state::<AppState>().model_manager;
-                match crate::commands::build_engine(mm, id) {
-                    Ok(engine) => {
-                        println!("[meeting] transcribing with {} (dictation keeps {:?})", id, active_id);
-                        std::sync::Arc::new(std::sync::Mutex::new(Some(engine)))
-                    }
-                    Err(e) => {
-                        eprintln!("[meeting] engine '{}' failed to load, using active: {}", id, e);
-                        engine_arc
-                    }
-                }
-            }
-            _ => engine_arc,
+        let title = format!("Meeting · {} min", (duration_seconds / 60.0).ceil() as u32);
+        let record = db::MeetingRecord {
+            id: id.clone(), timestamp_ms, title, duration_seconds, has_recording: true,
+            transcript: String::new(), summary: String::new(), minutes: Vec::new(),
+            decisions: Vec::new(), action_items: Vec::new(),
         };
-
-        if bail_if_cancelled(&app_handle, meeting_session_id) {
+        if let Err(error) = db.add_meeting(record.clone()) {
+            notify_error(&format!("Could not save meeting details. The WAV was retained as {id}.wav ({error})"));
             return;
         }
+        let _ = std::fs::remove_file(&raw_path);
+        let _ = app_handle.emit("patter://meetings_updated", ());
+        if cancelled() { return; }
+        process_recording(&app_handle, &settings, speech, audio, &record, num_speakers, session_id);
+    });
 
-        // No VAD here, unlike dictation. `trim_silence` deletes silence rather
-        // than muting it and splices the speech back together, which destroys
-        // the timeline the diarizer's timestamps are reported against and takes
-        // the turn-taking gaps pyannote segments on with it.
-        let audio = normalize_for_asr(audio);
+    Ok(())
+}
 
-        if bail_if_cancelled(&app_handle, meeting_session_id) {
-            return;
-        }
-
-        // Speaker labels: diarize + per-segment transcription. The engine lock
-        // is taken per segment inside diarize_and_transcribe, so an hour-long
-        // job doesn't freeze dictation. Any diarization failure falls back to
-        // plain transcription.
-        let diarized = if settings.diarize_meetings && crate::diarize::models_downloaded(&app_handle)
-        {
-            match crate::diarize::diarize_and_transcribe(
-                &app_handle,
-                &engine_arc,
-                &audio,
-                &language,
-                prompt.as_deref(),
-                num_speakers,
-            ) {
-                Ok(t) => Some(t),
-                Err(e) => {
-                    eprintln!("[diarize] failed, plain transcription: {}", e);
-                    None
-                }
+pub(crate) fn retry_transcription(app: &tauri::AppHandle, id: String) -> Result<(), String> {
+    let _guard = CAPTURE_CONTROL.lock().unwrap();
+    let state = app.state::<AppState>();
+    if PROCESSING.load(Ordering::SeqCst) || state.is_meeting_recording.load(Ordering::SeqCst) {
+        return Err("Wait for the current meeting job to finish".into());
+    }
+    let db = db::Db::new(app);
+    let record = db.get_meetings().into_iter().find(|record| record.id == id && record.has_recording)
+        .ok_or("Recording unavailable")?;
+    let path = db.meeting_recording_path(&id).ok_or("Recording unavailable")?;
+    let settings = state.settings.lock().unwrap().clone();
+    let speech = compatible::selected(&db, settings.meeting_engine_id.as_deref() == Some(compatible::ID))?;
+    let session_id = state.meeting_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = app.clone();
+    PROCESSING.store(true, Ordering::SeqCst);
+    let _ = app.emit("patter://meeting_state", "transcribing");
+    thread::spawn(move || {
+        let _processing = Processing;
+        match crate::meeting_audio::load(&path) {
+            Ok(audio) => process_recording(&app, &settings, Ok(speech), audio, &record, None, session_id),
+            Err(error) if !bail_if_cancelled(&app, session_id) => {
+                eprintln!("Could not read recording for transcription: {error}");
+                let _ = app.emit("patter://meeting_state", "error: Could not read the saved recording");
             }
-        } else {
-            None
-        };
-        let transcript = match diarized {
-            Some(t) => t,
-            None => {
-                let mut lock = engine_arc.lock().unwrap();
-                match lock.as_mut() {
-                    // Engine is shared with dictation — room audio is not whispered.
-                    Some(engine) => match {
-                        engine.set_whisper_mode(false);
-                        engine.transcribe(&audio, prompt.as_deref(), Some(&language))
-                    } {
-                        Ok(t) => t,
-                        Err(e) => {
-                            eprintln!("Meeting transcription failed: {}", e);
-                            let _ = app_handle
-                                .emit("patter://meeting_state", "error: transcription failed");
-                            return;
-                        }
-                    },
-                    None => {
-                        let _ = app_handle.emit("patter://meeting_state", "error: no model loaded");
+            Err(_) => {}
+        }
+    });
+    Ok(())
+}
+
+fn process_recording(
+    app: &tauri::AppHandle,
+    settings: &db::Settings,
+    speech: Result<Option<Connection>, String>,
+    audio: Vec<f32>,
+    record: &db::MeetingRecord,
+    num_speakers: Option<i32>,
+    session_id: u64,
+) {
+    let cancelled = || bail_if_cancelled(app, session_id);
+    let fail = |message: &str| {
+        if !cancelled() {
+            let _ = app.emit("patter://meeting_state", format!("error: {message}. Recording saved"));
+        }
+    };
+    if cancelled() { return; }
+    if audio.len() < WHISPER_SAMPLE_RATE as usize {
+        fail("Audio is too short to transcribe");
+        return;
+    }
+    let speech = match speech {
+        Ok(speech) => speech,
+        Err(error) => { fail(&error); return; }
+    };
+    let state = app.state::<AppState>();
+    let mut engine = state.engine.clone();
+    if speech.is_none() {
+        if let Some(id) = settings.meeting_engine_id.as_deref().filter(|id| *id != compatible::ID) {
+            let active_id = state.active_engine_id.lock().unwrap().clone();
+            if active_id.as_deref() != Some(id) {
+                let _ = app.emit("patter://meeting_progress", format!("Loading {id}…"));
+                match crate::commands::build_engine(&state.model_manager, id) {
+                    Ok(loaded) => engine = std::sync::Arc::new(Mutex::new(Some(loaded))),
+                    Err(error) => {
+                        eprintln!("Could not load meeting model {id}: {error}");
+                        fail("Could not load the selected meeting speech model");
                         return;
                     }
                 }
             }
+        }
+    }
+
+    let transcribe = |samples: &[f32]| {
+        if let Some(connection) = &speech {
+            compatible::transcribe(connection, samples, &settings.language, cancelled)
+        } else {
+            let mut engine_lock = engine.lock().unwrap();
+            let engine = engine_lock.as_mut().ok_or_else(|| anyhow::anyhow!("No speech model loaded"))?;
+            engine.set_whisper_mode(false);
+            let prompt = (!settings.custom_prompt.trim().is_empty()).then_some(settings.custom_prompt.as_str());
+            engine.transcribe(samples, prompt, Some(&settings.language))
+        }
+    };
+
+    // Keep the original timeline so playback positions match the detected turns.
+    let mut transcript = String::new();
+    let provider_speakers = speech.as_ref().filter(|_| settings.meeting_provider_speakers);
+    if let Some(connection) = provider_speakers {
+        let _ = app.emit("patter://meeting_progress", "Transcribing with provider speaker labels…");
+        let speakers = if settings.meeting_diarized_json {
+            compatible::SpeakerResponse::DiarizedJson
+        } else {
+            compatible::SpeakerResponse::ProviderDefault
         };
-        // Same pass dictation runs — the diarized form goes through it too,
-        // since the speaker labels it adds are not near-misses of anything.
-        let transcript = crate::dictionary::apply(&transcript, &settings.custom_prompt, &settings.dictionary_aliases);
-        let _ = app_handle.emit("patter://meeting_progress", "");
-
-        if transcript.is_empty() {
-            let _ = app_handle.emit("patter://meeting_state", "error: empty transcript");
-            return;
-        }
-
-        if bail_if_cancelled(&app_handle, meeting_session_id) {
-            return;
-        }
-
-        // Analysis is best-effort: no Ollama model → save transcript-only record.
-        // Meetings can use their own model; falls back to the cleanup model.
-        let dictionary = settings.custom_prompt.clone();
-        let meeting_model = settings.meeting_ollama_model.or(settings.ollama_model);
-        let analysis = if let Some(model) = meeting_model.as_deref() {
-            let _ = app_handle.emit("patter://meeting_state", "summarizing");
-            match crate::ollama::summarize_meeting(model, &transcript, &dictionary, |current, total| {
-                if total > 1 {
-                    if current < total {
-                        let _ = app_handle.emit("patter://meeting_progress", format!("Summarizing part {}/{}", current, total - 1));
-                    } else {
-                        let _ = app_handle.emit("patter://meeting_progress", "Synthesizing final summary".to_string());
-                    }
-                }
-            }) {
-                Ok(a) => a,
-                Err(e) => {
-                    eprintln!("Meeting analysis failed: {}", e);
-                    // Transcript-only record still gets saved below; tell the UI why
-                    // there's no summary.
-                    let _ = app_handle.emit(
-                        "patter://meeting_state",
-                        format!("error: summary failed ({}) — transcript saved", e),
-                    );
-                    Default::default()
+        match compatible::transcribe_audio(connection, &audio, &settings.language, speakers, cancelled) {
+            Ok((text, labelled)) => {
+                transcript = text;
+                if !labelled && !transcript.is_empty() && !cancelled() {
+                    let _ = app.emit("patter://meeting_warning", "The provider returned a transcript without speaker labels.");
                 }
             }
-        } else {
-            Default::default()
-        };
-
-        if bail_if_cancelled(&app_handle, meeting_session_id) {
-            return;
+            Err(error) => { fail(&error.to_string()); return; }
         }
+    } else if settings.diarize_meetings {
+        if crate::diarize::models_downloaded(app) {
+            match crate::diarize::speaker_turns(app, &audio, num_speakers) {
+                Ok(turns) => {
+                    match crate::diarize::transcribe_turns(app, &audio, &turns, &transcribe, cancelled) {
+                        Ok(text) => transcript = text,
+                        Err(error) if speech.is_some() => { fail(&error.to_string()); return; }
+                        Err(error) => eprintln!("Speaker turn transcription failed: {error}"),
+                    }
+                }
+                Err(error) => eprintln!("Speaker detection failed: {error}"),
+            }
+        }
+        if !cancelled() && transcript.is_empty() {
+            let _ = app.emit("patter://meeting_warning", "Speaker labels unavailable. Transcribing without labels.");
+        }
+    }
+    if cancelled() { return; }
+    if transcript.is_empty() && provider_speakers.is_none() {
+        let _ = app.emit("patter://meeting_progress", if speech.is_some() { "Transcribing with custom provider…" } else { "" });
+        match transcribe(&audio) {
+            Ok(text) => transcript = text,
+            Err(error) => { fail(&error.to_string()); return; }
+        }
+    }
+    if cancelled() { return; }
+    let transcript = crate::dictionary::apply(&transcript, &settings.custom_prompt, &settings.dictionary_aliases);
+    if transcript.trim().is_empty() {
+        fail("No speech transcribed");
+        return;
+    }
+    let db = db::Db::new(app);
+    {
+        let _guard = CAPTURE_CONTROL.lock().unwrap();
+        if cancelled() { return; }
+        match db.replace_meeting_transcript(&record.id, &record.transcript, &transcript) {
+            Ok(true) => {}
+            Ok(false) => { fail("The meeting changed while transcribing"); return; }
+            Err(_) => { fail("Could not save the transcript"); return; }
+        }
+    }
+    let _ = app.emit("patter://meetings_updated", ());
+    drop(audio);
+    if !record.transcript.trim().is_empty() {
+        let _ = app.emit("patter://meeting_state", "idle");
+        return;
+    }
+    let default_title = format!("Meeting · {} min", (record.duration_seconds / 60.0).ceil() as u32);
+    summarize(app, &db, settings, &record.id, &transcript, record.title == default_title, session_id);
+}
 
-        let timestamp_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-
-        let title = if analysis.title.is_empty() {
-            format!("Meeting · {} min", (duration_seconds / 60.0).ceil() as u32)
-        } else {
-            analysis.title
-        };
-
-        db::Db::new(&app_handle).add_meeting(db::MeetingRecord {
-            id: String::new(),
-            timestamp_ms,
-            title,
-            duration_seconds,
-            transcript,
-            summary: analysis.summary,
-            minutes: analysis.minutes,
-            decisions: analysis.decisions,
-            action_items: analysis.action_items,
-        });
-
-        let _ = app_handle.emit("patter://meetings_updated", ());
-        let _ = app_handle.emit("patter://meeting_state", "idle");
+pub(crate) fn regenerate_summary(app: &tauri::AppHandle, id: String) -> Result<(), String> {
+    let _guard = CAPTURE_CONTROL.lock().unwrap();
+    let state = app.state::<AppState>();
+    if PROCESSING.load(Ordering::SeqCst) || state.is_meeting_recording.load(Ordering::SeqCst) {
+        return Err("Wait for the current meeting job to finish".into());
+    }
+    let db = db::Db::new(app);
+    let meeting = db.get_meetings().into_iter().find(|m| m.id == id).ok_or("Meeting not found")?;
+    if meeting.transcript.trim().is_empty() {
+        return Err("Add a transcript before generating notes".into());
+    }
+    let settings = state.settings.lock().unwrap().clone();
+    if !summary_enabled(&settings) {
+        return Err("Select a meeting notes provider in Intelligence".into());
+    }
+    let session_id = state.meeting_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = app.clone();
+    PROCESSING.store(true, Ordering::SeqCst);
+    thread::spawn(move || {
+        let _processing = Processing;
+        summarize(&app, &db, &settings, &id, &meeting.transcript, false, session_id);
     });
-
     Ok(())
+}
+
+fn summary_enabled(settings: &db::Settings) -> bool {
+    settings.meeting_compatible_llm || settings.meeting_ollama_model.is_some() || settings.ollama_model.is_some()
+}
+
+fn summarize(app: &tauri::AppHandle, db: &db::Db, settings: &db::Settings, id: &str, transcript: &str, set_title: bool, session_id: u64) {
+    let cancelled = || bail_if_cancelled(app, session_id);
+    if cancelled() { return; }
+    if summary_enabled(settings) {
+        let _ = app.emit("patter://meeting_state", "summarizing");
+    }
+    let result = crate::compatible_llm::summarize(db, settings, transcript, |current, total| {
+        if !cancelled() && total > 1 {
+            let message = if current < total {
+                format!("Summarizing part {}/{}", current, total - 1)
+            } else {
+                "Synthesizing final summary".into()
+            };
+            let _ = app.emit("patter://meeting_progress", message);
+        }
+    }, cancelled);
+    if cancelled() { return; }
+    let status = match result {
+        Ok(Some(analysis)) => {
+            if matches!(db.update_meeting_analysis(id, analysis, set_title), Ok(true)) {
+                let _ = app.emit("patter://meetings_updated", ());
+                "idle".into()
+            } else {
+                "error: Could not save notes".into()
+            }
+        }
+        Ok(None) => "idle".into(),
+        Err(error) => format!("error: Could not generate notes ({error}). Transcript saved. Use Regenerate Notes to try again."),
+    };
+    let _ = app.emit("patter://meeting_state", status);
 }
 
 #[cfg(test)]
@@ -482,6 +617,20 @@ mod tests {
 
     fn peak_of(a: &[f32]) -> f32 {
         a.iter().map(|s| s.abs()).fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn meeting_meter_distinguishes_silence_signal_and_stalled_input() {
+        let mut cursor = 0;
+        let mut captured = vec![0.0, 0.0];
+        assert!((meeting_input_db(&captured, &mut cursor).unwrap() + 60.0).abs() < 0.01);
+        assert_eq!(meeting_input_db(&captured, &mut cursor), None);
+        captured.extend([0.1, -0.1]);
+        let db = meeting_input_db(&captured, &mut cursor).unwrap();
+        assert!((db + 20.0).abs() < 0.01);
+        captured.clear();
+        cursor = 0;
+        assert_eq!(meeting_input_db(&captured, &mut cursor), None);
     }
 
     #[test]

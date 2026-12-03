@@ -3,7 +3,7 @@ import { ArrowRight, Mic, RefreshCw, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ShortcutKeys } from "./ShortcutKeys";
 import { CleanupSparkle } from "./CleanupSparkle";
-import { builtInModelName, getSettings, getPermissionStatus, getMicrophones, getActiveEngine, getBuiltInStatus, listOllamaModels, onDbUpdated, openMicrophoneSettings, openAccessibilitySettings, openInputMonitoringSettings, type Settings, type PermissionStatus } from "@/lib/ipc";
+import { builtInModelName, getSettings, getPermissionStatus, getMicrophones, getActiveEngine, getBuiltInStatus, listOllamaModels, getLlmConnection, onDbUpdated, openMicrophoneSettings, openAccessibilitySettings, openInputMonitoringSettings, type Settings, type PermissionStatus } from "@/lib/ipc";
 import { MODEL_NAMES } from "../views/ModelsView";
 import { toast } from "sonner";
 
@@ -37,6 +37,10 @@ export function ReadinessPanel({ activity, listening = false, onPreferences, onM
               const status = await getBuiltInStatus(settings.built_in_model);
               cleanupIssue = !status.supported || !status.installed || !status.runtime_ready;
               cleanup = `${builtInModelName(settings.built_in_model)} ${cleanupIssue ? "needs setup" : "· available"}`;
+            } else if (settings.cleanup_provider === "compatible") {
+              const connection = await getLlmConnection();
+              cleanupIssue = !connection;
+              cleanup = connection ? `${connection.model} · custom LLM` : "Set up the custom LLM";
             } else {
               const models = await listOllamaModels();
               cleanupIssue = !settings.ollama_model || !models.some(model => model === settings.ollama_model || model === `${settings.ollama_model}:latest`);

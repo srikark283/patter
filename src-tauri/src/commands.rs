@@ -1,4 +1,5 @@
 use crate::asr;
+use crate::compatible_llm::{Connection, ConnectionStatus, Endpoint};
 use crate::db;
 use crate::models;
 use crate::recording;
@@ -99,7 +100,7 @@ pub fn get_meetings(app: tauri::AppHandle) -> Vec<db::MeetingRecord> {
 
 #[tauri::command]
 pub fn delete_meeting(app: tauri::AppHandle, id: String) -> Result<bool, String> {
-    Ok(db::Db::new(&app).delete_meeting(&id))
+    db::Db::new(&app).delete_meeting(&id).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -109,50 +110,92 @@ pub fn update_meeting(
     title: String,
     transcript: String,
 ) -> Result<bool, String> {
-    Ok(db::Db::new(&app).update_meeting(&id, &title, &transcript))
+    db::Db::new(&app).update_meeting(&id, &title, &transcript).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-pub fn regenerate_meeting_summary(
+pub fn regenerate_meeting_summary(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    crate::meeting::regenerate_summary(&app, id)
+}
+
+#[tauri::command]
+pub(crate) fn retry_meeting_transcription(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    crate::meeting::retry_transcription(&app, id)
+}
+
+#[tauri::command]
+pub fn get_meeting_recording_path(app: tauri::AppHandle, id: String) -> Result<std::path::PathBuf, String> {
+    let db = db::Db::new(&app);
+    if db.get_meetings().iter().any(|meeting| meeting.id == id && meeting.has_recording) {
+        return db.meeting_recording_path(&id).ok_or_else(|| "Recording unavailable".into());
+    }
+    Err("Recording unavailable".into())
+}
+
+#[tauri::command]
+pub async fn export_meeting_recording(app: tauri::AppHandle, id: String) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let from = get_meeting_recording_path(app.clone(), id)?;
+    let Some(to) = app.dialog().file()
+        .add_filter("WAV audio", &["wav"])
+        .set_file_name("meeting.wav")
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let to = to.into_path().map_err(|error| error.to_string())?;
+    let storage_dir = from.parent().and_then(|parent| std::fs::canonicalize(parent).ok());
+    let target_dir = std::fs::canonicalize(&to).ok()
+        .and_then(|target| target.parent().map(std::path::Path::to_path_buf))
+        .or_else(|| to.parent().and_then(|parent| std::fs::canonicalize(parent).ok()));
+    if storage_dir.is_some() && storage_dir == target_dir {
+        return Err("Choose a location outside Patter’s recording storage".into());
+    }
+    std::fs::copy(from, to).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub(crate) fn get_llm_connection(app: tauri::AppHandle) -> Result<Option<ConnectionStatus>, String> {
+    Ok(db::Db::new(&app).get_connection(Endpoint::Chat)?.map(|connection| connection.status()))
+}
+
+#[tauri::command]
+pub(crate) fn save_llm_connection(
     app: tauri::AppHandle,
-    id: String,
-) -> Result<(), String> {
-    let meetings = db::Db::new(&app).get_meetings();
-    let meeting = meetings.into_iter().find(|m| m.id == id).ok_or("Meeting not found")?;
-    
-    let state = app.state::<AppState>();
-    let settings = state.settings.lock().unwrap().clone();
-    let dictionary = settings.custom_prompt.clone();
-    let meeting_model = settings.meeting_ollama_model.or(settings.ollama_model);
-    let model = meeting_model.ok_or("No Ollama model selected")?;
-    
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
-        let _ = app_handle.emit("patter://meeting_state", "summarizing");
-        let transcript = meeting.transcript.clone();
-        let meeting_id = meeting.id.clone();
-        
-        match crate::ollama::summarize_meeting(&model, &transcript, &dictionary, |current, total| {
-            if total > 1 {
-                if current < total {
-                    let _ = app_handle.emit("patter://meeting_progress", format!("Summarizing part {}/{}", current, total - 1));
-                } else {
-                    let _ = app_handle.emit("patter://meeting_progress", "Synthesizing final summary".to_string());
-                }
-            }
-        }) {
-            Ok(analysis) => {
-                db::Db::new(&app_handle).update_meeting_analysis(&meeting_id, analysis);
-                let _ = app_handle.emit("patter://meetings_updated", ());
-            }
-            Err(e) => {
-                let _ = app_handle.emit("patter://meeting_state", format!("error: summary failed ({})", e));
-            }
-        }
-        let _ = app_handle.emit("patter://meeting_state", "idle");
-    });
-    
-    Ok(())
+    base_url: String,
+    model: String,
+    api_key: String,
+    keep_key: bool,
+) -> Result<ConnectionStatus, String> {
+    let saved = db::Db::new(&app).save_connection(Endpoint::Chat, Connection { base_url, model, api_key }, keep_key)?;
+    Ok(saved)
+}
+
+#[tauri::command]
+pub(crate) fn get_asr_connection(app: tauri::AppHandle) -> Result<Option<ConnectionStatus>, String> {
+    Ok(db::Db::new(&app).get_connection(Endpoint::Speech)?.map(|connection| connection.status()))
+}
+
+#[tauri::command]
+pub(crate) fn save_asr_connection(
+    app: tauri::AppHandle,
+    base_url: String,
+    model: String,
+    api_key: String,
+    keep_key: bool,
+) -> Result<ConnectionStatus, String> {
+    let saved = db::Db::new(&app).save_connection(Endpoint::Speech, Connection { base_url, model, api_key }, keep_key)?;
+    crate::tray::refresh(&app);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub(crate) async fn test_asr_connection(app: tauri::AppHandle) -> Result<(), String> {
+    let connection = db::Db::new(&app).get_connection(Endpoint::Speech)?.ok_or("Save the provider first")?;
+    tauri::async_runtime::spawn_blocking(move || asr::compatible::test(&connection).map_err(|error| error.to_string()))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -161,7 +204,7 @@ pub fn update_meeting_action_items(
     id: String,
     action_items: Vec<String>,
 ) -> Result<bool, String> {
-    Ok(db::Db::new(&app).update_meeting_action_items(&id, action_items))
+    db::Db::new(&app).update_meeting_action_items(&id, action_items).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -199,6 +242,11 @@ pub fn update_settings(app: tauri::AppHandle, settings: db::Settings) -> Result<
     let mut current_settings = state.settings.lock().unwrap();
     // Keep validation and activation serialized with model removal.
     crate::built_in::validate_settings(&settings)?;
+    let enables_meeting_asr = settings.meeting_engine_id.as_deref() == Some(asr::compatible::ID)
+        && settings.meeting_engine_id != current_settings.meeting_engine_id;
+    if enables_meeting_asr || (settings.dictation_custom_asr && !current_settings.dictation_custom_asr) {
+        asr::compatible::selected(&db::Db::new(&app), true)?;
+    }
     let old_hotkey = current_settings.hotkey.clone();
     let old_meeting_hotkey = current_settings.meeting_hotkey.clone();
     let old_command_hotkey = current_settings.command_hotkey.clone();
@@ -432,7 +480,16 @@ pub async fn import_data(app: tauri::AppHandle) -> Result<bool, String> {
     std::fs::File::open(path).map_err(|e| e.to_string())?
         .take(100_000_001).read_to_string(&mut json).map_err(|e| e.to_string())?;
     if json.len() > 100_000_000 { return Err("Backup exceeds the 100 MB import limit".into()); }
-    let backup: db::Backup = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    let mut backup: db::Backup = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    backup.settings.meeting_compatible_llm = false;
+    backup.settings.dictation_custom_asr = false;
+    if backup.settings.meeting_engine_id.as_deref() == Some(asr::compatible::ID) {
+        backup.settings.meeting_engine_id = None;
+    }
+    if backup.settings.cleanup_provider == crate::inference::CleanupProvider::Compatible {
+        backup.settings.cleanup_provider = crate::inference::CleanupProvider::Ollama;
+        backup.settings.llm_cleanup_enabled = false;
+    }
     crate::dictionary::validate_aliases(&backup.settings.custom_prompt, &backup.settings.dictionary_aliases)?;
 
     let state = app.state::<AppState>();
@@ -491,23 +548,39 @@ pub fn build_engine(
 #[tauri::command]
 pub fn set_engine(app: tauri::AppHandle, id: String) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let engine = build_engine(&state.model_manager, &id)?;
-
-    *state.engine.lock().unwrap() = Some(engine);
-    *state.active_engine_id.lock().unwrap() = Some(id.clone());
-
-    let mut settings = state.settings.lock().unwrap();
-    settings.active_engine_id = Some(id);
-    let _ = crate::db::Db::new(&app).save_settings(&settings);
-    drop(settings);
-
+    let db = db::Db::new(&app);
+    let custom = id == asr::compatible::ID;
+    let engine = if custom {
+        asr::compatible::selected(&db, true)?;
+        None
+    } else {
+        Some(build_engine(&state.model_manager, &id)?)
+    };
+    {
+        let mut settings = state.settings.lock().unwrap();
+        let mut next = settings.clone();
+        next.dictation_custom_asr = custom;
+        if !custom { next.active_engine_id = Some(id.clone()); }
+        db.save_settings(&next).map_err(|error| error.to_string())?;
+        if let Some(engine) = engine {
+            *state.engine.lock().unwrap() = Some(engine);
+            *state.active_engine_id.lock().unwrap() = Some(id);
+        }
+        *settings = next;
+    }
     crate::tray::refresh(&app);
+    let _ = app.emit("patter://speech_model_changed", ());
     Ok(())
 }
 
 #[tauri::command]
 pub fn get_active_engine(app: tauri::AppHandle) -> Option<String> {
-    app.state::<AppState>().active_engine_id.lock().unwrap().clone()
+    let state = app.state::<AppState>();
+    if state.settings.lock().unwrap().dictation_custom_asr {
+        return Some(asr::compatible::ID.into());
+    }
+    let active = state.active_engine_id.lock().unwrap().clone();
+    active
 }
 
 #[cfg(target_os = "macos")]
@@ -794,7 +867,7 @@ pub async fn test_built_in_cleanup(app: tauri::AppHandle, text: String, app_name
     if let Some(model) = model { settings.built_in_model = model; }
     tauri::async_runtime::spawn_blocking(move || {
         let text = crate::dictionary::apply(&text, &settings.custom_prompt, &settings.dictionary_aliases);
-        crate::inference::cleanup(&settings, &text, None, app_name.as_deref(), |_| {}, || false)
+        crate::inference::cleanup(&db::Db::new(&app), &settings, &text, None, app_name.as_deref(), |_| {}, || false)
     }).await.map_err(|e| e.to_string())?
 }
 

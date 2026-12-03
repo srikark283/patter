@@ -157,11 +157,11 @@ const ROWS = {
     keywords: "permissions access system settings grant" },
   backup: { icon: Download,
     title: "Backup & restore",
-    description: "Export settings, dictionary, snippets, memory, history, and meetings to a single file — or restore from one.",
+    description: "Export or restore settings, dictionary, snippets, memory, history, and meeting text as JSON. Export audio separately from Meetings.",
     keywords: "data backup restore export import" },
   privacy: { icon: ShieldCheck,
-    title: "Everything stays on your machine",
-    description: "Audio is captured, transcribed, and cleaned up entirely on-device. Whisper, Parakeet, and Patter Intelligence run locally. Nothing is ever uploaded — the only network traffic Patter makes is downloading models you explicitly request.",
+    title: "On-device by default",
+    description: "Audio capture runs on this device. A selected custom speech provider receives audio for transcription and can supply speaker labels. A selected custom LLM receives text for cleanup or meeting notes.",
     keywords: "privacy on-device local telemetry" },
 } satisfies Record<string, RowMeta>;
 
@@ -1066,9 +1066,9 @@ export function PreferencesView({ activeEngine }: PreferencesProps) {
         <Dialog open={confirmImportOpen} onOpenChange={setConfirmImportOpen}>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Replace all data with a backup?</DialogTitle>
+              <DialogTitle>Restore data from a backup?</DialogTitle>
               <DialogDescription>
-                You'll be asked to pick a backup file. Its contents overwrite your current settings, dictionary, snippets, memory, history, and meetings. This can't be undone.
+                The backup replaces your settings, dictionary, snippets, memory, history, and meeting list. Export any recordings you want to keep accessible before restoring.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>

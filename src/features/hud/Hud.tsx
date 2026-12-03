@@ -4,6 +4,7 @@ import { X, AudioLines, WandSparkles, Square, Check } from "lucide-react";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
 import { onHudState, onMeetingState, onLevels, setHudVisible, cancelDictation, stopMeetingRecording, cancelMeetingRecording } from "../../lib/ipc";
 import RecordingVisualizer from "./RecordingVisualizer";
+import { MeetingInputMeter } from "../meetings/MeetingInputMeter";
 
 type Phase = "idle" | "recording" | "processing" | "cleanup" | "notice" | "meeting" | "success";
 
@@ -158,8 +159,8 @@ export default function Hud() {
             exit={{ opacity: 0, y: reducedMotion ? 0 : 4, scale: reducedMotion ? 1 : 0.98 }}
             transition={{ duration: reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1], layout: { duration: reducedMotion ? 0 : 0.26, ease: [0.16, 1, 0.3, 1] } }}
             role="status"
-            aria-live="polite"
-            aria-label={phase === "meeting" ? `Meeting recording ${fmtElapsed(elapsed)}` : status}
+            aria-label={phase === "meeting" ? undefined : status}
+            aria-live={phase === "meeting" ? "off" : "polite"}
             className={`hud-pill ${phase}`}
           >
             <div
@@ -179,7 +180,11 @@ export default function Hud() {
               )}
 
               {phase === "meeting" && (
-                <span className="hud-label tabular-nums">{fmtElapsed(elapsed)}</span>
+                <>
+                  <span className="hud-label"><abbr title="Meeting recording">REC</abbr></span>
+                  <span className="hud-label tabular-nums">{fmtElapsed(elapsed)}</span>
+                  <MeetingInputMeter compact />
+                </>
               )}
 
               {phase === "processing" && (
@@ -199,6 +204,7 @@ export default function Hud() {
                 {phase === "meeting" ? (
                   <button
                     className="hud-cancel-btn text-white/40 hover:text-white/80"
+                    aria-label="Stop meeting recording"
                     title="Stop meeting recording"
                     onClick={() => stopMeetingRecording().catch(console.error)}
                   >

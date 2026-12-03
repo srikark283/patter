@@ -246,8 +246,8 @@ struct GenerateResponse {
 
 #[derive(Serialize)]
 pub(crate) struct ChatMessage {
-    role: String,
-    content: String,
+    pub(crate) role: String,
+    pub(crate) content: String,
 }
 
 #[derive(Deserialize)]
@@ -618,38 +618,64 @@ pub struct MeetingAnalysis {
 }
 
 /// Analyze a meeting transcript, chunking it if it's too long, and reporting progress.
-pub fn summarize_meeting<F>(model: &str, transcript: &str, dictionary: &str, mut progress: F) -> Result<MeetingAnalysis, String> 
-where F: FnMut(usize, usize) 
-{
-    const CHUNK_SIZE: usize = 12000;
-    
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    for line in transcript.lines() {
-        if current.len() + line.len() > CHUNK_SIZE && !current.is_empty() {
-            chunks.push(current.clone());
-            current.clear();
+pub fn summarize_meeting(
+    model: &str,
+    transcript: &str,
+    dictionary: &str,
+    progress: impl FnMut(usize, usize),
+    cancelled: impl Fn() -> bool,
+) -> Result<MeetingAnalysis, String> {
+    summarize_with(transcript, dictionary, progress, |prompt| {
+        if cancelled() { return Err(CLEANUP_CANCELLED.into()); }
+        generate_meeting_response(model, prompt)
+    })
+}
+
+pub(crate) fn summarize_with(
+    transcript: &str,
+    dictionary: &str,
+    mut progress: impl FnMut(usize, usize),
+    generate_response: impl Fn(&str) -> Result<String, String>,
+) -> Result<MeetingAnalysis, String> {
+    let generate = |prompt: &str| {
+        let response = generate_response(prompt)?;
+        if let Some(analysis) = parse_meeting_analysis(&response) {
+            return Ok(analysis);
         }
-        current.push_str(line);
-        current.push('\n');
+        let retry = format!(
+            "{prompt}\n\nReturn one complete JSON object. Use double-quoted strings and arrays of strings. Use [] for an empty list."
+        );
+        let response = generate_response(&retry)?;
+        parse_meeting_analysis(&response).ok_or_else(|| "The model could not return valid meeting notes".to_string())
+    };
+
+    const CHUNK_SIZE: usize = 12_000;
+    let mut chunks = Vec::new();
+    let mut remaining = transcript;
+    while remaining.len() > CHUNK_SIZE {
+        let mut end = CHUNK_SIZE;
+        while !remaining.is_char_boundary(end) {
+            end -= 1;
+        }
+        let prefix = &remaining[..end];
+        let split = prefix.rfind('\n').or_else(|| prefix.rfind(char::is_whitespace));
+        let end = split.filter(|index| *index > CHUNK_SIZE / 2).map_or(end, |index| index + 1);
+        chunks.push(&remaining[..end]);
+        remaining = &remaining[end..];
     }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    
+    chunks.push(remaining);
+
     let total_chunks = chunks.len();
     
     let mut analysis = if total_chunks <= 1 {
         progress(1, 1);
-        summarize_meeting_chunk(model, transcript, dictionary, true)?
+        generate(&meeting_chunk_prompt(transcript, dictionary, true))?
     } else {
         // Map stage
         let mut chunk_analyses = Vec::new();
         for (i, chunk) in chunks.iter().enumerate() {
             progress(i + 1, total_chunks + 1); // +1 for the reduce stage
-            if let Ok(analysis) = summarize_meeting_chunk(model, chunk, dictionary, false) {
-                chunk_analyses.push(analysis);
-            }
+            chunk_analyses.push(generate(&meeting_chunk_prompt(chunk, dictionary, false))?);
         }
         
         // Reduce stage
@@ -673,8 +699,7 @@ where F: FnMut(usize, usize)
             MEETING_KEYS_CORE, combined_json
         );
         
-        println!("[meeting] reducing {} chunks with model={}", chunk_analyses.len(), model);
-        run_json_generate::<MeetingAnalysis>(model, &prompt)?
+        generate(&prompt)?
     };
 
     if analysis.minutes.is_empty() {
@@ -690,7 +715,7 @@ where F: FnMut(usize, usize)
     Ok(analysis)
 }
 
-fn summarize_meeting_chunk(model: &str, transcript: &str, dictionary: &str, is_full: bool) -> Result<MeetingAnalysis, String> {
+fn meeting_chunk_prompt(transcript: &str, dictionary: &str, is_full: bool) -> String {
     // Only Whisper takes the dictionary as an ASR initial prompt; Parakeet
     // ignores it. Repeating it here is what makes it work on either engine —
     // and meetings are where the proper nouns concentrate.
@@ -721,7 +746,7 @@ fn summarize_meeting_chunk(model: &str, transcript: &str, dictionary: &str, is_f
         MEETING_KEYS_CORE.to_string()
     };
 
-    let prompt = format!(
+    format!(
         "You are analyzing a meeting transcript produced by automatic speech recognition.\n\n\
          {}\n\n\
          About the transcript:\n\
@@ -736,13 +761,10 @@ fn summarize_meeting_chunk(model: &str, transcript: &str, dictionary: &str, is_f
          <transcript>\n{}\n</transcript>\n\n\
          Respond with ONLY the JSON object. No markdown code fences, no explanation before or after.",
         scope_note, dictionary_note, keys, transcript
-    );
-    
-    println!("[meeting] mapping chunk of size {} with model={}", transcript.len(), model);
-    run_json_generate::<MeetingAnalysis>(model, &prompt)
+    )
 }
 
-fn run_json_generate<T: serde::de::DeserializeOwned>(model: &str, prompt: &str) -> Result<T, String> {
+fn generate_meeting_response(model: &str, prompt: &str) -> Result<String, String> {
     require_local_model(model)?;
     let resp: GenerateResponse = client()
         .post(format!("{}/api/generate", OLLAMA_URL))
@@ -759,33 +781,102 @@ fn run_json_generate<T: serde::de::DeserializeOwned>(model: &str, prompt: &str) 
         .json()
         .map_err(|e| format!("Bad response from Ollama: {}", e))?;
         
-    let mut raw = resp.response.trim().to_string();
-    if let Some(end_think) = raw.find("</think>") {
-        raw = raw[end_think + 8..].trim().to_string();
+    Ok(resp.response)
+}
+
+fn parse_meeting_analysis(text: &str) -> Option<MeetingAnalysis> {
+    use serde_json::Value;
+
+    let raw = text.trim();
+    let raw = if raw.starts_with("<think>") {
+        raw.split_once("</think>")?.1.trim_start()
+    } else {
+        raw
+    };
+    // A JSON stream reads one complete value, leaving any closing fence or prose.
+    // Start at the first object, but reject a bare list of note objects.
+    let start = raw.find('{')?;
+    if raw.starts_with('[') || raw[..start].trim_end().ends_with('[') {
+        return None;
     }
-    
-    // Strip markdown code fences if the model returned them
-    if raw.starts_with("```") {
-        if let Some(first_newline) = raw.find('\n') {
-            raw = raw[first_newline..].trim().to_string();
+    let mut values = serde_json::Deserializer::from_str(&raw[start..]).into_iter::<Value>();
+    let mut object = values.next()?.ok()?;
+    let fields = object.as_object_mut()?;
+    let known = ["title", "summary", "minutes", "decisions", "action_items"];
+    if !known.iter().any(|key| fields.get(*key).is_some_and(|value| !value.is_null())) {
+        return None;
+    }
+    fields.retain(|key, value| known.contains(&key.as_str()) && !value.is_null());
+    for key in ["minutes", "decisions", "action_items"] {
+        if let Some(value) = fields.get_mut(key) {
+            if let Some(line) = value.as_str() {
+                let line = line.trim();
+                *value = if line.is_empty() { Value::Array(Vec::new()) } else { serde_json::json!([line]) };
+            }
         }
     }
-    if raw.ends_with("```") {
-        raw = raw[..raw.len() - 3].trim().to_string();
-    }
-    
-    serde_json::from_str(&raw).map_err(|e| {
-        format!(
-            "Ollama returned malformed analysis ({}): {:?}",
-            e,
-            raw.chars().take(120).collect::<String>()
-        )
-    })
+    serde_json::from_value(object).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_accept_json_with_wrappers_and_simple_field_variations() {
+        let text = "<think>Plan the summary</think> Here are the notes:\n```json\n{\"title\":\"Roadmap\",\"summary\":null,\"decisions\":\"  Ship in May.  \",\"minutes\":[\"Braces {in} a string\"]}\n```\nDone.";
+        let analysis = parse_meeting_analysis(text).unwrap();
+        assert_eq!(analysis.title, "Roadmap");
+        assert_eq!(analysis.summary, "");
+        assert_eq!(analysis.decisions, ["Ship in May."]);
+        assert_eq!(analysis.minutes, ["Braces {in} a string"]);
+        for bad in [
+            r#"{"status":"failed"}"#,
+            r#"{"summary":"unfinished"#,
+            r#"{"minutes":{"text":"wrong type"}}"#,
+            "```json\n[{\"summary\":\"wrong top-level type\"}]\n```",
+        ] {
+            assert!(parse_meeting_analysis(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn notes_retry_a_malformed_reply_once_without_retrying_transport_errors() {
+        let calls = std::cell::Cell::new(0);
+        let result = summarize_with("We decided to ship.", "", |_, _| {}, |prompt| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 { return Ok("Here’s a broken reply {".into()); }
+            assert!(prompt.contains("Return one complete JSON object"));
+            Ok(r#"{"title":"Release","decisions":["Ship"]}"#.into())
+        }).unwrap();
+        assert_eq!(result.decisions, ["Ship"]);
+        assert_eq!(calls.get(), 2);
+
+        for reply in [Ok("broken".to_string()), Err("Provider unavailable".to_string())] {
+            calls.set(0);
+            assert!(summarize_with("A meeting", "", |_, _| {}, |_| {
+                calls.set(calls.get() + 1);
+                reply.clone()
+            }).is_err());
+            assert_eq!(calls.get(), if reply.is_ok() { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn chunks_long_unlabelled_transcripts_at_utf8_boundaries() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let transcript = "界".repeat(4_001);
+        summarize_with(&transcript, "", |_, _| {}, |prompt| {
+            calls.set(calls.get() + 1);
+            if let Some((_, text)) = prompt.split_once("<transcript>\n") {
+                assert!(text.split("</transcript>").next().unwrap().trim_end().len() <= 12_000);
+            }
+            Ok(r#"{"minutes":[]}"#.into())
+        }).unwrap();
+        assert_eq!(calls.get(), 3); // Two chunks, then consolidation.
+    }
+
 
     /// Two things at once. Every token before the last two messages must be
     /// identical whatever the context is, or Ollama reprefills the examples on

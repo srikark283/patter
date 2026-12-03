@@ -2,17 +2,23 @@ use crate::asr::ASREngine;
 use crate::models;
 use std::sync::{atomic::AtomicBool, mpsc::Sender, Arc, Mutex};
 
+// Dictation and meetings share the input stream. Serialize their capture transitions.
+pub(crate) static CAPTURE_CONTROL: Mutex<()> = Mutex::new(());
+
+pub(crate) type CaptureBuffer = Arc<Mutex<Vec<f32>>>;
+
 pub enum AudioCommand {
-    Start(Arc<Mutex<Vec<f32>>>, Option<String>),
+    Start(CaptureBuffer, Option<String>),
     Stop,
+    StopMeeting(Sender<()>),
     Reconnect {
         stream_id: u64,
-        captured: Arc<Mutex<Vec<f32>>>,
+        captured: CaptureBuffer,
     },
 }
 
 pub struct AppState {
-    pub captured: Arc<Mutex<Vec<f32>>>,
+    pub captured: Mutex<Option<CaptureBuffer>>,
     pub audio_tx: Sender<AudioCommand>,
     pub device_config: Arc<Mutex<cpal::SupportedStreamConfig>>,
     pub is_recording: Arc<AtomicBool>,
@@ -25,7 +31,7 @@ pub struct AppState {
     /// rather than as text to paste; cleared at the start of every recording so
     /// a plain dictation can never inherit a stale selection.
     pub command_selection: Arc<Mutex<Option<String>>>,
-    pub meeting_captured: Arc<Mutex<Vec<f32>>>,
+    pub meeting_captured: Mutex<Option<CaptureBuffer>>,
     /// Open handle to the on-disk meeting buffer (16 kHz mono f32-le), so long
     /// meetings hold at most a couple seconds of raw audio in RAM. The mutex
     /// also orders concurrent drains.
@@ -41,6 +47,9 @@ pub struct AppState {
     /// Set by `cancel` (for dictation) to tell the post-recording pipeline
     /// to bail at its next checkpoint instead of saving.
     pub dictation_session_id: Arc<std::sync::atomic::AtomicU64>,
+    // Snapshot the selected endpoint and credentials when capture begins.
+    pub dictation_asr: Mutex<Option<crate::compatible_llm::Connection>>,
+    pub meeting_asr: Mutex<Result<Option<crate::compatible_llm::Connection>, String>>,
     pub engine: Arc<Mutex<Option<Box<dyn ASREngine>>>>,
     pub active_engine_id: Arc<Mutex<Option<String>>>,
     pub model_manager: models::registry::ModelManager,

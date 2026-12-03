@@ -41,7 +41,7 @@ pub fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let state = app.state::<AppState>();
     let paused = state.is_paused.load(Ordering::SeqCst);
     let meeting_active = state.is_meeting_recording.load(Ordering::SeqCst);
-    let active_engine = state.active_engine_id.lock().unwrap().clone();
+    let active_engine = commands::get_active_engine(app.clone());
     let selected_mic = state.settings.lock().unwrap().microphone.clone();
     let downloaded = state.model_manager.downloaded_ids();
     let history = db::Db::new(app).get_history();
@@ -109,8 +109,9 @@ pub fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         Some("CmdOrCtrl+,"),
     )?));
 
-    if !downloaded.is_empty() {
-        let model_items: Vec<CheckMenuItem<Wry>> = downloaded
+    let speech_provider = db::Db::new(app).get_connection(crate::compatible_llm::Endpoint::Speech).ok().flatten();
+    if !downloaded.is_empty() || speech_provider.is_some() {
+        let mut model_items: Vec<CheckMenuItem<Wry>> = downloaded
             .iter()
             .map(|id| {
                 CheckMenuItem::with_id(
@@ -123,6 +124,13 @@ pub fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
                 )
             })
             .collect::<Result<_, _>>()?;
+        if speech_provider.is_some() {
+            let id = crate::asr::compatible::ID;
+            model_items.push(CheckMenuItem::with_id(
+                app, format!("model:{id}"), "Custom provider (uploads audio)", true,
+                active_engine.as_deref() == Some(id), None::<&str>,
+            )?);
+        }
         let refs: Vec<&dyn IsMenuItem<Wry>> =
             model_items.iter().map(|i| i as &dyn IsMenuItem<Wry>).collect();
         items.push(Box::new(Submenu::with_items(app, "Speech Models", true, &refs)?));

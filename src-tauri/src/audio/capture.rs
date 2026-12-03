@@ -187,6 +187,10 @@ pub fn init_audio() -> (Sender<AudioCommand>, Arc<Mutex<cpal::SupportedStreamCon
                 AudioCommand::Stop => {
                     stream = None;
                 }
+                AudioCommand::StopMeeting(stopped) => {
+                    drop(stream.take());
+                    let _ = stopped.send(());
+                }
                 AudioCommand::Reconnect { stream_id, captured } => {
                     if stream.as_ref().map(|s| s.id) != Some(stream_id) {
                         continue;

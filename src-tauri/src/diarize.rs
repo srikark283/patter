@@ -1,5 +1,3 @@
-use std::sync::{Arc, Mutex};
-
 use sherpa_onnx::{
     FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
     OfflineSpeakerSegmentationModelConfig, OfflineSpeakerSegmentationPyannoteModelConfig,
@@ -7,7 +5,6 @@ use sherpa_onnx::{
 };
 use tauri::{Emitter, Manager};
 
-use crate::asr::ASREngine;
 use crate::state::AppState;
 
 pub const SEGMENTATION_ID: &str = "diar-segmentation";
@@ -22,7 +19,7 @@ pub fn models_downloaded(app: &tauri::AppHandle) -> bool {
     mm.is_downloaded(SEGMENTATION_ID) && mm.is_downloaded(EMBEDDING_ID)
 }
 
-fn fmt_ts(secs: f32) -> String {
+pub(crate) fn fmt_ts(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
     if h > 0 {
@@ -32,19 +29,12 @@ fn fmt_ts(secs: f32) -> String {
     }
 }
 
-/// Diarize `audio` (16 kHz mono) and transcribe each speaker turn with the
-/// active ASR engine, producing "[mm:ss] Speaker N: text" lines. The engine
-/// lock is taken per turn so long meetings don't block dictation.
-pub fn diarize_and_transcribe(
+/// Detect speaker changes on-device and merge adjacent segments into turns.
+pub(crate) fn speaker_turns(
     app: &tauri::AppHandle,
-    engine: &Arc<Mutex<Option<Box<dyn ASREngine>>>>,
     audio: &[f32],
-    language: &str,
-    prompt: Option<&str>,
     num_speakers: Option<i32>,
-) -> Result<String, String> {
-    const SAMPLE_RATE: usize = 16_000;
-
+) -> Result<Vec<(i32, f32, f32)>, String> {
     let (seg_path, emb_path) = {
         let mm = &app.state::<AppState>().model_manager;
         (
@@ -55,9 +45,16 @@ pub fn diarize_and_transcribe(
         )
     };
 
-    { let state = app.state::<AppState>();
-      state.model_manager.verify_variant(SEGMENTATION_ID).map_err(|e| e.to_string())?;
-      state.model_manager.verify_variant(EMBEDDING_ID).map_err(|e| e.to_string())?;
+    {
+        let state = app.state::<AppState>();
+        state
+            .model_manager
+            .verify_variant(SEGMENTATION_ID)
+            .map_err(|e| e.to_string())?;
+        state
+            .model_manager
+            .verify_variant(EMBEDDING_ID)
+            .map_err(|e| e.to_string())?;
     }
     let config = OfflineSpeakerDiarizationConfig {
         segmentation: OfflineSpeakerSegmentationModelConfig {
@@ -81,8 +78,7 @@ pub fn diarize_and_transcribe(
     };
 
     let _ = app.emit("patter://meeting_progress", "Detecting speakers…");
-    let diarizer =
-        OfflineSpeakerDiarization::create(&config).ok_or("failed to create diarizer")?;
+    let diarizer = OfflineSpeakerDiarization::create(&config).ok_or("failed to create diarizer")?;
     let result = diarizer.process(audio).ok_or("diarization failed")?;
     let segments = result.sort_by_start_time();
     if segments.is_empty() {
@@ -94,16 +90,27 @@ pub fn diarize_and_transcribe(
     for seg in &segments {
         if let Some(last) = turns.last_mut() {
             if last.0 == seg.speaker && seg.start - last.2 < MERGE_GAP_SECONDS {
-                last.2 = seg.end;
+                last.2 = last.2.max(seg.end);
                 continue;
             }
         }
         turns.push((seg.speaker, seg.start, seg.end));
     }
 
+    Ok(turns)
+}
+
+pub(crate) fn transcribe_turns(
+    app: &tauri::AppHandle,
+    audio: &[f32],
+    turns: &[(i32, f32, f32)],
+    transcribe: impl Fn(&[f32]) -> anyhow::Result<String>,
+    cancelled: impl Fn() -> bool,
+) -> anyhow::Result<String> {
+    const SAMPLE_RATE: usize = crate::meeting_audio::SAMPLE_RATE as usize;
     // Number speakers by order of first appearance, not pyannote's indices.
     let mut speaker_order: Vec<i32> = Vec::new();
-    for (spk, _, _) in &turns {
+    for (spk, _, _) in turns {
         if !speaker_order.contains(spk) {
             speaker_order.push(*spk);
         }
@@ -112,6 +119,9 @@ pub fn diarize_and_transcribe(
     let total = turns.len();
     let mut lines: Vec<String> = Vec::new();
     for (i, (spk, start, end)) in turns.iter().enumerate() {
+        if cancelled() {
+            anyhow::bail!("Transcription cancelled");
+        }
         let _ = app.emit(
             "patter://meeting_progress",
             format!("Transcribing turn {} of {}", i + 1, total),
@@ -130,44 +140,19 @@ pub fn diarize_and_transcribe(
             turn.resize(SAMPLE_RATE, 0.0);
         }
 
-        // Lock per turn: dictation stays usable while a meeting processes.
-        let text = {
-            let mut lock = engine.lock().unwrap();
-            let eng = lock.as_mut().ok_or("no model loaded")?;
-            // Engine is shared with dictation — room audio is not whispered.
-            eng.set_whisper_mode(false);
-            eng.transcribe(&turn, prompt, Some(language))
-        };
-        match text {
-            Ok(t) if !t.trim().is_empty() => {
-                let n = speaker_order.iter().position(|x| x == spk).unwrap() + 1;
-                let line = format!("[{}] Speaker {}: {}", fmt_ts(*start), n, t.trim());
-                // Stream each finished turn so the transcript builds visibly
-                // instead of the user staring at a spinner for the length of a
-                // whole meeting. One line per event, not the accumulated text:
-                // re-sending the whole transcript every turn is quadratic.
-                //
-                // Carries its turn index so the receiver can write by position.
-                // An append would double the transcript if the event ever gets
-                // delivered twice, and React StrictMode plus async `listen()`
-                // makes a duplicate subscription genuinely reachable.
-                let _ = app.emit("patter://meeting_partial", (i, &line));
-                lines.push(line);
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("[diarize] turn transcription failed: {}", e),
+        let text = transcribe(&turn)?;
+        if cancelled() {
+            anyhow::bail!("Transcription cancelled");
+        }
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() {
+            let n = speaker_order.iter().position(|x| x == spk).unwrap() + 1;
+            let line = format!("[{}] Speaker {}: {}", fmt_ts(f64::from(*start)), n, text);
+            // Stream each completed turn with its index so repeated events replace the same row.
+            let _ = app.emit("patter://meeting_partial", (i, &line));
+            lines.push(line);
         }
     }
 
-    if lines.is_empty() {
-        return Err("no speech in any segment".to_string());
-    }
-    println!(
-        "[diarize] {} speakers, {} segments -> {} turns, {} spoken lines",
-        result.num_speakers(),
-        segments.len(),
-        total,
-        lines.len()
-    );
     Ok(lines.join("\n"))
 }

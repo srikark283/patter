@@ -1,3 +1,4 @@
+use crate::compatible_llm::{Connection, ConnectionStatus, Endpoint};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::fs;
@@ -80,6 +81,8 @@ pub struct Settings {
     pub silence_timeout_ms: u32,
     pub active_engine_id: Option<String>,
     #[serde(default)]
+    pub dictation_custom_asr: bool,
+    #[serde(default)]
     pub llm_cleanup_enabled: bool,
     #[serde(default)]
     pub cleanup_provider: crate::inference::CleanupProvider,
@@ -89,6 +92,8 @@ pub struct Settings {
     pub ollama_model: Option<String>,
     #[serde(default)]
     pub meeting_ollama_model: Option<String>,
+    #[serde(default)]
+    pub meeting_compatible_llm: bool,
     /// How long Ollama keeps the model resident. -1 holds it indefinitely,
     /// 0 unloads it as soon as the request finishes.
     #[serde(default = "default_ollama_keep_alive_minutes")]
@@ -115,6 +120,10 @@ pub struct Settings {
     /// Label speakers in meeting transcripts (needs diarization models).
     #[serde(default)]
     pub diarize_meetings: bool,
+    #[serde(default)]
+    pub meeting_provider_speakers: bool,
+    #[serde(default)]
+    pub meeting_diarized_json: bool,
     /// ASR engine for meetings. None = whatever dictation is using. Room audio
     /// and close-mic dictation reward different models, and a meeting is a
     /// batch job that can afford a slower, more accurate one.
@@ -180,11 +189,13 @@ impl Default for Settings {
             language: "auto".to_string(),
             silence_timeout_ms: 1000,
             active_engine_id: None,
+            dictation_custom_asr: false,
             llm_cleanup_enabled: false,
             cleanup_provider: crate::inference::CleanupProvider::default(),
             built_in_model: crate::inference::BuiltInModel::default(),
             ollama_model: None,
             meeting_ollama_model: None,
+            meeting_compatible_llm: false,
             ollama_keep_alive_minutes: default_ollama_keep_alive_minutes(),
             hud_position: default_hud_position(),
             play_sounds: default_play_sounds(),
@@ -195,6 +206,8 @@ impl Default for Settings {
             onboarding_done: false,
             push_to_talk: false,
             diarize_meetings: false,
+            meeting_provider_speakers: false,
+            meeting_diarized_json: false,
             app_profiles: Vec::new(),
             auto_update: true,
             snippets: Vec::new(),
@@ -217,6 +230,8 @@ pub struct MeetingRecord {
     pub timestamp_ms: u64,
     pub title: String,
     pub duration_seconds: f32,
+    #[serde(skip_deserializing)]
+    pub has_recording: bool,
     pub transcript: String,
     pub summary: String,
     #[serde(default)]
@@ -292,6 +307,11 @@ pub struct Db {
 }
 
 impl Db {
+    #[cfg(test)]
+    pub(crate) fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+
     pub fn new(app_handle: &tauri::AppHandle) -> Self {
         let data_dir = app_handle.path().app_data_dir().expect("failed to get app data dir");
         if !data_dir.exists() {
@@ -497,85 +517,124 @@ impl Db {
         }
     }
 
+    pub(crate) fn get_connection(&self, kind: Endpoint) -> Result<Option<Connection>, String> {
+        match fs::read(self.data_dir.join(kind.file())) {
+            Ok(content) => serde_json::from_slice(&content).map(Some)
+                .map_err(|_| "Could not read the provider configuration".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("Could not open the provider configuration".into()),
+        }
+    }
+
+    pub(crate) fn save_connection(&self, kind: Endpoint, mut connection: Connection, keep_key: bool) -> Result<ConnectionStatus, String> {
+        static CONNECTION_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CONNECTION_WRITE.lock().unwrap();
+        connection.normalize(kind)?;
+        if keep_key && connection.api_key.is_empty() {
+            if let Some(saved) = self.get_connection(kind)? {
+                if saved.base_url == connection.base_url {
+                    connection.api_key = saved.api_key;
+                }
+            }
+        }
+        let content = serde_json::to_vec(&connection).map_err(|_| "Could not encode the provider configuration")?;
+        self.atomic_write(kind.file(), &content).map_err(|e| e.to_string())?;
+        Ok(connection.status())
+    }
+
+    pub(crate) fn meeting_recording_path(&self, id: &str) -> Option<PathBuf> {
+        crate::meeting_audio::path(&self.data_dir, id)
+    }
+
     pub fn get_meetings(&self) -> Vec<MeetingRecord> {
         let path = self.data_dir.join("meetings.json");
-        if let Ok(content) = fs::read_to_string(path) {
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            Vec::new()
+        let mut meetings: Vec<MeetingRecord> = fs::read_to_string(path).ok()
+            .and_then(|content| serde_json::from_str(&content).ok()).unwrap_or_default();
+        for meeting in &mut meetings {
+            meeting.has_recording = self.meeting_recording_path(&meeting.id).is_some_and(|path| path.is_file());
         }
+        meetings
     }
 
-    pub fn save_meetings(&self, meetings: &[MeetingRecord]) {
-        if writable().is_err() { return; }
-        if let Ok(content) = serde_json::to_vec_pretty(meetings) {
-            if self.atomic_write("meetings.json", &content).is_err() { eprintln!("Could not save meetings"); }
-        }
+    fn save_meetings(&self, meetings: &[MeetingRecord]) -> std::io::Result<()> {
+        let content = serde_json::to_vec_pretty(meetings)?;
+        self.atomic_write("meetings.json", &content)
     }
 
-    pub fn add_meeting(&self, mut record: MeetingRecord) {
+    pub fn add_meeting(&self, record: MeetingRecord) -> std::io::Result<()> {
         let _guard = MEETING_WRITE.lock().unwrap();
-        if record.id.is_empty() {
-            record.id = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-                .to_string();
-        }
         let mut meetings = self.get_meetings();
         meetings.insert(0, record);
-        self.save_meetings(&meetings);
+        self.save_meetings(&meetings)
     }
 
     /// Edit the user-correctable fields of a meeting (title, transcript).
-    pub fn update_meeting(&self, id: &str, title: &str, transcript: &str) -> bool {
+    pub fn update_meeting(&self, id: &str, title: &str, transcript: &str) -> std::io::Result<bool> {
         let _guard = MEETING_WRITE.lock().unwrap();
         let mut meetings = self.get_meetings();
         let Some(meeting) = meetings.iter_mut().find(|m| m.id == id) else {
-            return false;
+            return Ok(false);
         };
         meeting.title = title.to_string();
         meeting.transcript = transcript.to_string();
-        self.save_meetings(&meetings);
-        true
+        self.save_meetings(&meetings)?;
+        Ok(true)
     }
 
-    pub fn update_meeting_action_items(&self, id: &str, action_items: Vec<String>) -> bool {
+    pub fn replace_meeting_transcript(&self, id: &str, previous: &str, transcript: &str) -> std::io::Result<bool> {
+        let _guard = MEETING_WRITE.lock().unwrap();
+        let mut meetings = self.get_meetings();
+        let Some(meeting) = meetings.iter_mut().find(|m| m.id == id && m.transcript == previous) else {
+            return Ok(false);
+        };
+        meeting.transcript = transcript.to_string();
+        self.save_meetings(&meetings)?;
+        Ok(true)
+    }
+
+    pub fn update_meeting_action_items(&self, id: &str, action_items: Vec<String>) -> std::io::Result<bool> {
         let _guard = MEETING_WRITE.lock().unwrap();
         let mut meetings = self.get_meetings();
         let Some(meeting) = meetings.iter_mut().find(|m| m.id == id) else {
-            return false;
+            return Ok(false);
         };
         meeting.action_items = action_items;
-        self.save_meetings(&meetings);
-        true
+        self.save_meetings(&meetings)?;
+        Ok(true)
     }
 
-    pub fn update_meeting_analysis(&self, id: &str, analysis: crate::ollama::MeetingAnalysis) -> bool {
+    pub fn update_meeting_analysis(&self, id: &str, analysis: crate::ollama::MeetingAnalysis, set_title: bool) -> std::io::Result<bool> {
         let _guard = MEETING_WRITE.lock().unwrap();
         let mut meetings = self.get_meetings();
         let Some(meeting) = meetings.iter_mut().find(|m| m.id == id) else {
-            return false;
+            return Ok(false);
         };
+        if set_title && !analysis.title.is_empty() { meeting.title = analysis.title; }
         meeting.summary = analysis.summary;
         meeting.minutes = analysis.minutes;
         meeting.decisions = analysis.decisions;
         meeting.action_items = analysis.action_items;
-        self.save_meetings(&meetings);
-        true
+        self.save_meetings(&meetings)?;
+        Ok(true)
     }
 
-    pub fn delete_meeting(&self, id: &str) -> bool {
+    pub fn delete_meeting(&self, id: &str) -> std::io::Result<bool> {
         let _guard = MEETING_WRITE.lock().unwrap();
         let mut meetings = self.get_meetings();
-        let initial_len = meetings.len();
-        meetings.retain(|m| m.id != id);
-        if meetings.len() != initial_len {
-            self.save_meetings(&meetings);
-            true
-        } else {
-            false
+        if !meetings.iter().any(|meeting| meeting.id == id) {
+            return Ok(false);
         }
+        writable()?;
+        if let Some(path) = self.meeting_recording_path(id) {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        meetings.retain(|meeting| meeting.id != id);
+        self.save_meetings(&meetings)?;
+        Ok(true)
     }
 
     pub fn update_record_text(&self, id: &str, new_text: &str) -> bool {
@@ -655,6 +714,59 @@ mod history_metadata_tests {
         assert_eq!(db.get_history()[0].text, "Keep my words");
         assert!(db.get_meetings().is_empty());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_key_is_retained_only_for_the_same_endpoint() {
+        let dir = std::env::temp_dir().join(format!("patter-llm-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = Db::with_data_dir(dir.clone());
+        let connection = |base_url: &str, api_key: &str| crate::compatible_llm::Connection {
+            base_url: base_url.into(), model: "model".into(), api_key: api_key.into(),
+        };
+        db.save_connection(Endpoint::Chat, connection("https://example.com/v1/", "test-key"), true).unwrap();
+        db.save_connection(Endpoint::Chat, connection("https://example.com/v1", ""), true).unwrap();
+        assert_eq!(db.get_connection(Endpoint::Chat).unwrap().unwrap().api_key, "test-key");
+        db.save_connection(Endpoint::Speech, connection("https://example.com/v1", ""), true).unwrap();
+        assert!(db.get_connection(Endpoint::Speech).unwrap().unwrap().api_key.is_empty());
+        db.save_connection(Endpoint::Speech, connection("https://example.com/v1", "speech-key"), true).unwrap();
+        assert_eq!(db.get_connection(Endpoint::Chat).unwrap().unwrap().api_key, "test-key");
+        db.save_connection(Endpoint::Chat, connection("https://other.example.com/v1", ""), true).unwrap();
+        assert!(db.get_connection(Endpoint::Chat).unwrap().unwrap().api_key.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_meetings_and_recordings_can_be_read_and_deleted() {
+        let dir = std::env::temp_dir().join(format!("patter-meeting-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("meetings.json"), r#"[{"id":"123","timestamp_ms":1,"title":"Old","duration_seconds":1.0,"transcript":"Legacy transcript","summary":""}]"#).unwrap();
+        let db = Db::with_data_dir(dir.clone());
+        let mut meeting = db.get_meetings().pop().unwrap();
+        assert!(!meeting.has_recording);
+        meeting.id = "recording-123".into();
+        let recording = db.meeting_recording_path(&meeting.id).unwrap();
+        crate::meeting_audio::save(&recording, &[0.0]).unwrap();
+        db.add_meeting(meeting).unwrap();
+        assert!(db.get_meetings()[0].has_recording);
+        assert!(db.delete_meeting("recording-123").unwrap());
+        assert!(!recording.exists());
+        assert_eq!(db.get_meetings()[0].id, "123");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retranscription_preserves_notes_and_requires_the_original_transcript() {
+        let dir = std::env::temp_dir().join(format!("patter-retranscribe-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("meetings.json"), r#"[{"id":"test","timestamp_ms":1,"title":"My title","duration_seconds":1.0,"transcript":"Happy evening","summary":"My notes","action_items":["[x] Complete"]}]"#).unwrap();
+        let db = Db::with_data_dir(dir.clone());
+        assert!(!db.replace_meeting_transcript("test", "stale draft", "Wrong").unwrap());
+        assert!(db.replace_meeting_transcript("test", "Happy evening", "Happy hacking").unwrap());
+        let meeting = db.get_meetings().pop().unwrap();
+        assert_eq!((meeting.title.as_str(), meeting.transcript.as_str(), meeting.summary.as_str()), ("My title", "Happy hacking", "My notes"));
+        assert_eq!(meeting.action_items, ["[x] Complete"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

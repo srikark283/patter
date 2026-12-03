@@ -26,6 +26,7 @@ export interface MeetingRecord {
   timestamp_ms: number;
   title: string;
   duration_seconds: number;
+  has_recording?: boolean;
   transcript: string;
   summary: string;
   minutes: string[];

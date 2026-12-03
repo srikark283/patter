@@ -8,6 +8,7 @@ pub enum CleanupProvider {
     Ollama,
     #[serde(alias = "patter")]
     BuiltIn,
+    Compatible,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -23,11 +24,12 @@ pub enum BuiltInModel {
 }
 
 pub fn cleanup(
+    db: &crate::db::Db,
     settings: &Settings,
     text: &str,
     extra: Option<&str>,
     app_name: Option<&str>,
-    on_partial: impl FnMut(&str),
+    mut on_partial: impl FnMut(&str),
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
     let cleaned = match settings.cleanup_provider {
@@ -42,6 +44,16 @@ pub fn cleanup(
             on_partial,
             cancelled,
         ),
+        CleanupProvider::Compatible => {
+            if cancelled() { return Err(crate::ollama::CLEANUP_CANCELLED.into()); }
+            let connection = db.get_connection(crate::compatible_llm::Endpoint::Chat)?.ok_or("Configure the custom LLM in Intelligence")?;
+            let result = connection.complete(&crate::ollama::cleanup_messages(text, extra));
+            if cancelled() { return Err(crate::ollama::CLEANUP_CANCELLED.into()); }
+            let cleaned = result?.replace("[EMPTY]", "").trim().to_string();
+            if cleaned.is_empty() { return Err("The LLM returned no cleaned text".into()); }
+            on_partial(&cleaned);
+            Ok(cleaned)
+        }
         CleanupProvider::BuiltIn => {
             crate::built_in::cleanup(settings, text, extra, app_name, on_partial, cancelled)
         }
@@ -204,8 +216,9 @@ mod tests {
             custom_prompt: "OpenAI".into(),
             ..Settings::default()
         };
+        let db = crate::db::Db::with_data_dir(std::env::temp_dir());
         assert_eq!(
-            cleanup(&settings, "Open AI", None, None, |_| {}, || false),
+            cleanup(&db, &settings, "Open AI", None, None, |_| {}, || false),
             Err("Select an Ollama cleanup model".into())
         );
     }

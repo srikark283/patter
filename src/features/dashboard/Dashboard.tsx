@@ -3,7 +3,7 @@ import { lazy, Suspense, useState, useEffect, useLayoutEffect, useRef } from "re
 import { Home as HomeIcon, UsersRound as MeetingsIcon, CaseSensitive as DictionaryIcon, Cog as SettingsIcon, Brain as MemoryIcon, AudioLines as ModelsIcon, WandSparkles as AIIcon, History as HistoryIcon, Zap as SnippetsIcon, ChevronRight } from "lucide-react";
 
 import { AppStats, TranscriptionRecord } from "../../types";
-import { getStats, getHistory, getSettings, onDownloadProgress, onDbUpdated, getModelStates, ModelState, getActiveEngine, accessibilityTrusted, openAccessibilitySettings, onAccessibilityMissing, onUpdateAvailable, onNavigate, onCleanupError } from "../../lib/ipc";
+import { getStats, getHistory, getSettings, onDownloadProgress, onDbUpdated, getModelStates, ModelState, getActiveEngine, accessibilityTrusted, openAccessibilitySettings, onAccessibilityMissing, onUpdateAvailable, onNavigate, onCleanupError, onSpeechModelChanged, onAsrError } from "../../lib/ipc";
 import { promptUpdateInstall } from "../../lib/update";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -103,6 +103,8 @@ export default function Dashboard() {
     const unlistenAx = onAccessibilityMissing(warnAccessibility);
 
     const unlistenCleanup = onCleanupError(message => toast.error(message));
+    const unlistenAsr = onAsrError(message => toast.error(message, { action: { label: "Speech Models", onClick: () => setActiveTab("models") } }));
+    const unlistenSpeechModel = onSpeechModelChanged(() => getActiveEngine().then(setActiveEngine).catch(console.error));
     const unlistenUpdate = onUpdateAvailable(promptUpdateInstall);
     const unlistenNav = onNavigate(setActiveTab);
 
@@ -123,6 +125,8 @@ export default function Dashboard() {
       unlistenDb.then((f) => f());
       unlistenAx.then((f) => f());
       unlistenCleanup.then((f) => f());
+      unlistenAsr.then((f) => f());
+      unlistenSpeechModel.then((f) => f());
       unlistenUpdate.then((f) => f());
       unlistenNav.then((f) => f());
     };
@@ -237,7 +241,7 @@ export default function Dashboard() {
           <Suspense fallback={<div role="status" className="py-12 text-sm text-muted-foreground">Opening workspace…</div>}>
           <motion.div key={activeTab} initial={{ opacity: 0.65, y: reducedMotion ? 0 : 5 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reducedMotion ? 0 : 0.2, ease: [0.16, 1, 0.3, 1] }}>
           {activeTab === "dashboard" && <DashboardView stats={stats} history={history} onViewAll={() => setActiveTab("history")} onPreferences={() => setActiveTab("preferences")} activeEngine={activeEngine} onModels={() => setActiveTab("models")} onIntelligence={() => setActiveTab("ai")} onHistoryChange={setHistory} />}
-          {activeTab === "meetings" && <MeetingsView modelStatus={modelStatus} />}
+          {activeTab === "meetings" && <MeetingsView modelStatus={modelStatus} onSpeechModels={() => setActiveTab("models")} />}
           {activeTab === "history" && <HistoryView history={history} setHistory={setHistory} />}
           {activeTab === "memory" && <MemoryView />}
           {activeTab === "dictionary" && <DictionaryView />}
@@ -255,6 +259,7 @@ export default function Dashboard() {
               onModelDeleted={refreshModelStatus}
               statusError={modelStatusError}
               onRetry={refreshModelStatus}
+              onMeetings={() => setActiveTab("meetings")}
             />
           )}
           {activeTab === "ai" && <AIView />}

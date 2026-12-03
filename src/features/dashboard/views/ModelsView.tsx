@@ -1,8 +1,9 @@
+import { CustomSpeechProvider } from "../components/CustomSpeechProvider";
 import { StageProgress } from "../components/StageProgress";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { Check, Download, Loader2, Trash2, RefreshCw, ArrowRight, Zap, Languages, HardDrive } from "lucide-react";
-import { downloadModel, setEngine, deleteModel, ModelState } from "../../../lib/ipc";
+import { downloadModel, setEngine, deleteModel, ModelState, CUSTOM_ASR_ID } from "../../../lib/ipc";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
@@ -48,9 +49,10 @@ const VENDOR_LOGOS: Record<ModelSpec["vendor"], string> = {
 
 export const ALL_MODEL_IDS = MODELS.map((m) => m.id);
 
-export const MODEL_NAMES: Record<string, string> = Object.fromEntries(
-  MODELS.map((m) => [m.id, m.fullName])
-);
+export const MODEL_NAMES: Record<string, string> = {
+  ...Object.fromEntries(MODELS.map((m) => [m.id, m.fullName])),
+  [CUSTOM_ASR_ID]: "Custom speech provider",
+};
 
 /// Whether each model can transcribe anything other than English — drives the
 /// language picker, which is inert on `.en` weights.
@@ -70,9 +72,10 @@ interface Props {
   onModelDeleted?: () => void;
   statusError?: string;
   onRetry?: () => void;
+  onMeetings?: () => void;
 }
 
-export function ModelsView({ activeEngine, setActiveEngine, modelStatus, modelStray, modelStatusLoading, downloadingId, setDownloadingId, downloadProgress, onModelDeleted, statusError, onRetry }: Props) {
+export function ModelsView({ activeEngine, setActiveEngine, modelStatus, modelStray, modelStatusLoading, downloadingId, setDownloadingId, downloadProgress, onModelDeleted, statusError, onRetry, onMeetings }: Props) {
   const [operation, setOperation] = useState<{ id: string; kind: "download" | "select" | "delete" } | null>(null);
   const [setup, setSetup] = useState<{ id: string; stage: number; activate: boolean } | null>(null);
   const operationLock = useRef(false);
@@ -158,7 +161,9 @@ export function ModelsView({ activeEngine, setActiveEngine, modelStatus, modelSt
   };
 
   return <div className="space-y-5 workspace-enter pb-6">
-    <PageHeader title="Speech Models" description="Choose how Patter hears you. Download once, transcribe on your device." />
+    <PageHeader title="Speech Models" description="Choose a local model or connect your own speech-to-text provider." />
+    <CustomSpeechProvider active={activeEngine === CUSTOM_ASR_ID} disabled={busy}
+      onActivated={() => { setSetup(null); setActiveEngine(CUSTOM_ASR_ID); }} onMeetings={onMeetings} />
 
     {(setup || downloadingId) && <section aria-label="Model setup progress" className="setup-progress space-y-3 rounded-xl p-4">
       <p role="status" className="text-sm font-medium">{MODEL_NAMES[setup?.id ?? downloadingId!] ?? setup?.id ?? downloadingId} · {setup?.stage === 2 ? setup.activate ? "Ready to dictate" : "Download complete" : setup?.stage === 1 ? "Loading model…" : "Downloading model…"}</p>

@@ -4,12 +4,13 @@ import { toast } from "sonner";
 import { RefreshCw, Trash2, Info, Server, Clock, WandSparkles, Zap, Check, Plus, Loader2 } from "lucide-react";
 import { NativeAppIcon } from "../components/NativeAppIcon";
 import { Button } from "@/components/ui/button";
-import { getSettings, updateSettings, listOllamaModels, getBuiltInStatus, enableBuiltInModel, deleteBuiltInModel, builtInModelName, Settings, BuiltInStatus } from "../../../lib/ipc";
+import { getSettings, updateSettings, listOllamaModels, getBuiltInStatus, enableBuiltInModel, deleteBuiltInModel, builtInModelName, Settings, BuiltInStatus, getLlmConnection, saveLlmConnection, type LlmConnection } from "../../../lib/ipc";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { PageHeader } from "../components/PageHeader";
 import { CleanupPlayground } from "../components/CleanupPlayground";
 import { BuiltInModelSettings } from "../components/BuiltInModelSettings";
 import { SettingIcon } from "../components/SettingIcon";
+import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
   Select,
@@ -62,6 +63,46 @@ export function AIView() {
   const [modelStatuses, setModelStatuses] = useState<Partial<Record<Settings["built_in_model"], BuiltInStatus>>>({});
   const [modelSearch, setModelSearch] = useState("");
   const [section, setSection] = useState("dictation");
+  const [connection, setConnection] = useState<LlmConnection | null>(null);
+  const [connectionError, setConnectionError] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [llmModel, setLlmModel] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [clearKey, setClearKey] = useState(false);
+
+  const loadConnection = async () => {
+    setConnectionError("");
+    try {
+      const saved = await getLlmConnection();
+      setConnection(saved);
+      setBaseUrl(saved?.base_url ?? "");
+      setLlmModel(saved?.model ?? "");
+    } catch (error) { setConnectionError(String(error)); }
+  };
+
+  const saveConnection = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveMessage("Saving…");
+    setConnectionError("");
+    try {
+      const saved = await saveLlmConnection(baseUrl, llmModel, clearKey ? "" : apiKey, !clearKey);
+      setConnection(saved);
+      setBaseUrl(saved.base_url);
+      setLlmModel(saved.model);
+      setApiKey("");
+      setClearKey(false);
+      setSaveMessage("Saved");
+    } catch (error) {
+      setConnectionError(String(error));
+      setSaveMessage("Could not save changes");
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
   const [editingProfile, setEditingProfile] = useState<number | null>(null);
   const savingRef = useRef(false);
   const [saving, setSaving] = useState(false);
@@ -125,7 +166,7 @@ export function AIView() {
     } catch (error) { setLoadError(String(error)); }
   };
   useEffect(() => {
-    void load(); refreshOllama();
+    void load(); void loadConnection(); refreshOllama();
     for (const model of ["patter-1-nano", "patter-1-mini", "patter-1-omni"] as const) {
       getBuiltInStatus(model).then(status => setModelStatuses(previous => ({ ...previous, [model]: status }))).catch(() => {});
     }
@@ -172,7 +213,7 @@ export function AIView() {
       <div className="space-y-6 pb-10">
         <PageHeader
           title="Intelligence"
-          description="Local intelligence for dictation cleanup, meeting notes, and per-app tone."
+          description="Models for dictation cleanup, meeting notes, and per-app tone."
         />
         {loadError ? <div role="alert" className="space-y-3 rounded-xl border border-border p-4"><p className="text-sm text-destructive">Could not load Intelligence settings. {loadError}</p><Button variant="outline" onClick={() => void load()}><RefreshCw size={14} />Retry</Button></div> : <div role="status" aria-label="Loading Intelligence settings">{Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="mb-3 h-[104px] w-full rounded-xl" />)}</div>}
       </div>
@@ -194,14 +235,14 @@ export function AIView() {
     <div className="intelligence-workspace space-y-6 workspace-enter pb-6">
       <PageHeader
         title="Intelligence"
-        description="Choose how Patter refines your words, with everything processed locally."
+        description="Choose local models or connect your own LLM for cleanup and meeting notes."
         action={<span role="status" className={cn("inline-flex items-center gap-1.5 text-xs", saveMessage === "Saved" ? "text-success" : saveMessage.startsWith("Could") ? "text-destructive" : "text-muted-foreground")}>{saving ? <Loader2 size={13} className="animate-spin" /> : saveMessage === "Saved" ? <Check size={13} /> : null}{saveMessage}</span>}
       />
-      <nav className="intelligence-sections" aria-label="Intelligence sections">{[{ id: "dictation", label: "Dictation" }, { id: "meetings", label: "Meetings" }, { id: "profiles", label: "App profiles" }].map(item => <button key={item.id} type="button" aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>{item.label}{item.id === "profiles" && profilesDirty ? " · Unsaved" : ""}</button>)}</nav>
+      <nav className="intelligence-sections" aria-label="Intelligence sections">{[{ id: "dictation", label: "Dictation" }, { id: "meetings", label: "Meetings" }, { id: "compatible", label: "Custom LLM" }, { id: "profiles", label: "App profiles" }].map(item => <button key={item.id} type="button" aria-current={section === item.id ? "page" : undefined} onClick={() => setSection(item.id)}>{item.label}{item.id === "profiles" && profilesDirty ? " · Unsaved" : ""}</button>)}</nav>
       <fieldset disabled={saving || setupBusy || !!removingModel} className="min-w-0 space-y-5">
 
       {/* Ollama status */}
-      {section === "meetings" && <div className="surface-raised rounded-xl p-4 flex items-center justify-between">
+      {section === "meetings" && !settings.meeting_compatible_llm && <div className="surface-raised rounded-xl p-4 flex items-center justify-between">
         <div className="flex min-w-0 flex-1 items-center gap-3">
           <span
             className={cn(
@@ -217,7 +258,7 @@ export function AIView() {
             </p>
             <p className="text-xs text-muted-foreground">
               {ollamaUp
-                ? "Everything below runs locally — nothing leaves your device."
+                ? "Ollama runs on this device."
                 : "Start Ollama and download a model with ollama pull <model>, then refresh."}
             </p>
           </div>
@@ -234,7 +275,7 @@ export function AIView() {
 
       {/* Dictation cleanup */}
       <section hidden={section !== "dictation"} className="space-y-4">
-        <header className="provider-section-heading"><div><h2>Patter Intelligence</h2><p>Polish your words. Privately, on your Mac.</p></div><div className="provider-cleanup-toggle"><span>Dictation cleanup</span><Switch checked={settings.llm_cleanup_enabled} disabled={!settings.llm_cleanup_enabled && (providerChoice !== settings.cleanup_provider || (builtInSelected ? !builtInReady || modelChoice !== settings.built_in_model || settings.language !== "en" : !ollamaReady))} aria-label="Enable dictation cleanup" onCheckedChange={checked => update({ llm_cleanup_enabled: checked })} /></div></header>
+        <header className="provider-section-heading"><div><h2>Patter Intelligence</h2><p>Choose a model to polish your dictation.</p></div><div className="provider-cleanup-toggle"><span>Dictation cleanup</span><Switch checked={settings.llm_cleanup_enabled} disabled={!settings.llm_cleanup_enabled && (providerChoice !== settings.cleanup_provider || (builtInSelected ? !builtInReady || modelChoice !== settings.built_in_model || settings.language !== "en" : providerChoice === "compatible" ? !connection : !ollamaReady))} aria-label="Enable dictation cleanup" onCheckedChange={checked => update({ llm_cleanup_enabled: checked })} /></div></header>
         <div className="intelligence-configuration">
           <div className="patter-model-gallery" aria-label="Patter models">
             {[{ id: "patter-1-nano" as const, title: "Patter 1 Nano", lead: "A lighter footprint", description: "For short, everyday dictation with grammar fixes and custom app instructions.", family: "Gemma 270M · 4-bit", detail: "Best suited to short dictation. Longer inputs are split into chunks; if generation is truncated, the original transcript is kept." }, { id: "patter-1-mini" as const, title: "Patter 1 Mini", lead: "More model capacity", description: "A larger model for instruction-based cleanup and app-specific formatting.", family: "Qwen3 0.6B · 4-bit", detail: "Accepts the same custom app instructions as nano. Comparative quality and speed have not yet been benchmarked." }, { id: "patter-1-omni" as const, title: "Patter 1 Omni", lead: "LFM2 dictation cleanup", description: "Dictation cleanup and app-specific formatting with Omni.", family: "LFM2 · 4-bit", detail: "Accepts custom app instructions. Comparative quality and speed have not yet been benchmarked." }].map(option => {
@@ -330,7 +371,7 @@ export function AIView() {
             </div>
             </details>
           )}
-          <div className="flex flex-wrap items-center justify-between gap-3 p-4"><p className="text-xs text-muted-foreground">Memory and meeting notes use Ollama independently of your dictation provider.</p><Button disabled={!ollamaReady || settings.cleanup_provider === "ollama" && settings.llm_cleanup_enabled} onClick={() => update({ cleanup_provider: "ollama", llm_cleanup_enabled: true })}>{settings.cleanup_provider === "ollama" && settings.llm_cleanup_enabled ? "Current default" : "Set as default"}</Button></div>
+          <div className="flex flex-wrap items-center justify-between gap-3 p-4"><p className="text-xs text-muted-foreground">Ollama also supports local memory and meeting notes.</p><Button disabled={!ollamaReady || settings.cleanup_provider === "ollama" && settings.llm_cleanup_enabled} onClick={() => update({ cleanup_provider: "ollama", llm_cleanup_enabled: true })}>{settings.cleanup_provider === "ollama" && settings.llm_cleanup_enabled ? "Current default" : "Set as default"}</Button></div>
           </section>}
           <CleanupPlayground settings={settings} statuses={modelStatuses} busy={setupBusy || !!removingModel} />
         </div>
@@ -339,7 +380,12 @@ export function AIView() {
       {/* Meetings */}
       <section hidden={section !== "meetings"} className="space-y-4">
         <h2 className="px-1 text-base font-medium">Meeting intelligence</h2>
-        <div className="surface-raised rounded-xl">
+        {settings.meeting_compatible_llm ? (
+          <div className="surface-raised flex flex-wrap items-center justify-between gap-3 rounded-xl p-4">
+            <p className="text-sm">Meeting notes use {connection?.model ?? "the custom LLM"}.</p>
+            <Button variant="outline" onClick={() => setSection("compatible")}>Manage provider</Button>
+          </div>
+        ) : <div className="surface-raised rounded-xl">
           <div className="flex flex-wrap items-center justify-between gap-4 p-4">
             <div className="flex min-w-0 flex-1 items-center gap-3">
               <SettingIcon tone="intelligence" icon={WandSparkles} active={!!settings.meeting_ollama_model} />
@@ -367,6 +413,56 @@ export function AIView() {
             </Select>
           </div>
           {!ollamaUp && <div className="px-4 pb-4"><Button variant="outline" size="sm" disabled={checkingOllama} onClick={refreshOllama}><RefreshCw size={13} className={checkingOllama ? "animate-spin" : ""} />Check Ollama</Button></div>}
+        </div>}
+      </section>
+
+      <section hidden={section !== "compatible"} className="space-y-4">
+        <form onSubmit={saveConnection} className="surface-raised space-y-4 rounded-xl p-4">
+          <div>
+            <h2 className="text-base font-medium">OpenAI-compatible endpoint</h2>
+            <p className="mt-1 text-xs text-muted-foreground">Connect a hosted provider or a local server that supports chat completions.</p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="space-y-1 text-sm">Base URL
+              <Input type="url" value={baseUrl} onChange={event => setBaseUrl(event.target.value)} placeholder="https://api.openai.com/v1" required />
+            </label>
+            <label className="space-y-1 text-sm">Model ID
+              <Input value={llmModel} onChange={event => setLlmModel(event.target.value)} placeholder="Model ID from your provider" required />
+            </label>
+          </div>
+          <label className="block space-y-1 text-sm">API key
+            <Input type="password" autoComplete="off" value={apiKey} onChange={event => setApiKey(event.target.value)} disabled={clearKey}
+              placeholder={connection?.has_api_key ? "Key saved for the current URL" : "Optional for endpoints without authentication"} />
+          </label>
+          {connection?.has_api_key && (
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" checked={clearKey} onChange={event => setClearKey(event.target.checked)} />
+              Remove the saved key when saving
+            </label>
+          )}
+          {connectionError && <p role="alert" className="text-sm text-destructive">{connectionError}</p>}
+          <Button type="submit">Save connection</Button>
+        </form>
+        <div className="surface-raised divide-y divide-border rounded-xl">
+          <div className="flex items-center justify-between gap-4 p-4">
+            <div>
+              <p className="text-sm font-medium" id="custom-cleanup-label">Use for dictation cleanup</p>
+              <p className="text-xs text-muted-foreground">Sends dictated text, vocabulary hints, and applicable formatting instructions to the configured endpoint.</p>
+            </div>
+            <Switch aria-labelledby="custom-cleanup-label" checked={settings.cleanup_provider === "compatible" && settings.llm_cleanup_enabled}
+              disabled={!connection && settings.cleanup_provider !== "compatible"} onCheckedChange={async enabled => {
+                if (await update({ cleanup_provider: "compatible", llm_cleanup_enabled: enabled })) setProviderChoice("compatible");
+              }} />
+          </div>
+          <div className="flex items-center justify-between gap-4 p-4">
+            <div>
+              <p className="text-sm font-medium" id="custom-meeting-label">Use for meeting notes</p>
+              <p className="text-xs text-muted-foreground">Sends meeting transcripts and vocabulary hints to the notes endpoint. Transcription and speaker labels use your Meetings settings.</p>
+            </div>
+            <Switch aria-labelledby="custom-meeting-label" checked={!!settings.meeting_compatible_llm}
+              disabled={!connection && !settings.meeting_compatible_llm}
+              onCheckedChange={enabled => update({ meeting_compatible_llm: enabled })} />
+          </div>
         </div>
       </section>
 

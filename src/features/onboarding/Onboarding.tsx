@@ -1,3 +1,4 @@
+import { CustomSpeechProvider } from "../dashboard/components/CustomSpeechProvider";
 import { ShortcutKeys } from "../dashboard/components/ShortcutKeys";
 import { useState, useEffect } from "react";
 import { toast } from "sonner";
@@ -18,6 +19,7 @@ import {
   openMicrophoneSettings,
   requestMicrophonePermission,
   ModelState,
+  CUSTOM_ASR_ID,
 } from "../../lib/ipc";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
@@ -254,17 +256,17 @@ export function Onboarding({
       title: "Get a speech model",
       body: modelReady ? (
         <p>
-          You already have a model installed{activeEngine ? " and active" : ""} — you're set. You
-          can manage models anytime from the Models tab.
+          {activeEngine === CUSTOM_ASR_ID ? "Your custom speech provider is selected for dictation." : "A local speech model is available."} You can manage models anytime in Speech Models.
         </p>
       ) : (
         <>
           <p>
-            Transcription runs on-device, so Patter needs a model. We recommend{" "}
-            <span className="text-foreground/90 font-medium">{RECOMMENDED_MODEL_NAME}</span> (
-            {RECOMMENDED_MODEL_SIZE}) — balanced speed and accuracy. You can switch models later in
-            the Models tab.
+            Download <span className="font-medium text-foreground">{RECOMMENDED_MODEL_NAME}</span> ({RECOMMENDED_MODEL_SIZE})
+            to transcribe on this device, or use your own speech provider.
           </p>
+          <div className="mt-4 text-foreground">
+            <CustomSpeechProvider active={false} disabled={downloading} onActivated={() => setActiveEngine(CUSTOM_ASR_ID)} />
+          </div>
           {downloading && (
             <div className="mt-4">
               <Progress value={downloadProgress} />
@@ -339,7 +341,7 @@ export function Onboarding({
         <div className="absolute inset-0 bg-noise opacity-[0.025]" />
       </div>
 
-      <div className="relative w-[440px] max-w-[90vw]">
+      <div className="relative max-h-[95vh] w-[520px] max-w-[90vw] overflow-y-auto p-1">
         <div className="flex items-center gap-3 mb-8">
           <img src={icon} alt="Patter" className="w-10 h-10" />
           <h1 className="font-display text-[28px] font-semibold tracking-[1px]">Patter</h1>

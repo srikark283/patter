@@ -358,11 +358,10 @@
   opacity: 1;
   animation: hud-breathe 1.6s ease-in-out infinite;
 }
-/* Meeting: same red as dictation but slower breathe — calm hour-long presence. */
+/* The meeting dot marks recording state. The input meter reflects sound. */
 .hud-dot.meeting {
   background: #f0555f;
   opacity: 1;
-  animation: hud-breathe 3.5s ease-in-out infinite;
 }
 @keyframes hud-breathe {
   0%, 100% {
@@ -703,3 +702,56 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
 .patter-model-card:is(:hover, :focus-within) .emblem-orbits { animation: orbital-turn 1200ms cubic-bezier(.16,1,.3,1) 1; }
 @keyframes orbital-turn { from { transform: rotate(-14deg); } to { transform: rotate(0); } }
 @media (prefers-reduced-motion: reduce) { .patter-model-card:is(:hover, :focus-within) .emblem-orbits { animation: none; } }
+
+.meeting-input {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted-foreground);
+}
+.meeting-input-bars {
+  display: inline-flex;
+  align-items: stretch;
+  height: 12px;
+  gap: 3px;
+}
+.meeting-input-bars span {
+  width: 9px;
+  border-radius: 2px;
+  background: currentColor;
+  opacity: .22;
+}
+.meeting-input-bars span[data-lit="true"] {
+  background: var(--color-steelIce);
+  opacity: 1;
+}
+.meeting-input-label {
+  min-width: 13ch;
+  font-size: 12px;
+  font-weight: 500;
+}
+.meeting-input[data-signal="missing"] .meeting-input-label {
+  color: var(--color-warning);
+}
+.meeting-input[data-compact="true"] {
+  gap: 6px;
+  color: #c1c9d4;
+}
+.meeting-input[data-compact="true"] .meeting-input-bars {
+  height: 9px;
+  gap: 2px;
+}
+.meeting-input[data-compact="true"] .meeting-input-bars span {
+  width: 4px;
+}
+.meeting-input[data-compact="true"] .meeting-input-label {
+  font-size: 10px;
+  white-space: nowrap;
+}
+.hud-pill.meeting .hud-cancel-btn {
+  opacity: 1;
+  color: #e7eaee;
+}
+.hud-pill.meeting abbr {
+  text-decoration: none;
+}

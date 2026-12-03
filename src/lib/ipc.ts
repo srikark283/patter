@@ -20,11 +20,13 @@ export interface Settings {
   language: string;
   silence_timeout_ms: number;
   llm_cleanup_enabled: boolean;
-  cleanup_provider: "ollama" | "built_in";
+  cleanup_provider: "ollama" | "built_in" | "compatible";
   built_in_model: "patter-1-nano" | "patter-1-mini" | "patter-1-omni";
   ollama_model: string | null;
   meeting_ollama_model: string | null;
+  meeting_compatible_llm?: boolean;
   meeting_engine_id: string | null;
+  dictation_custom_asr?: boolean;
   ollama_keep_alive_minutes: number;
   trim_silence: boolean;
   whisper_mode: boolean;
@@ -34,6 +36,8 @@ export interface Settings {
   onboarding_done: boolean;
   push_to_talk: boolean;
   diarize_meetings: boolean;
+  meeting_provider_speakers?: boolean;
+  meeting_diarized_json?: boolean;
   app_profiles: AppProfile[];
   auto_update: boolean;
   snippets: Snippet[];
@@ -126,6 +130,51 @@ export function getMeetings() {
   return invoke<MeetingRecord[]>("get_meetings");
 }
 
+export function retryMeetingTranscription(id: string) {
+  return invoke<void>("retry_meeting_transcription", { id });
+}
+
+export function getMeetingRecordingPath(id: string) {
+  return invoke<string>("get_meeting_recording_path", { id });
+}
+
+export function exportMeetingRecording(id: string) {
+  return invoke<boolean>("export_meeting_recording", { id });
+}
+
+export type ProviderConnection = { base_url: string; model: string; has_api_key: boolean };
+export type LlmConnection = ProviderConnection;
+
+export const CUSTOM_ASR_ID = "custom-asr";
+
+export function getAsrConnection() {
+  return invoke<ProviderConnection | null>("get_asr_connection");
+}
+
+export function saveAsrConnection(baseUrl: string, model: string, apiKey: string, keepKey: boolean) {
+  return invoke<ProviderConnection>("save_asr_connection", { baseUrl, model, apiKey, keepKey });
+}
+
+export function testAsrConnection() {
+  return invoke<void>("test_asr_connection");
+}
+
+export const onSpeechModelChanged = (callback: () => void) =>
+  listen("patter://speech_model_changed", callback);
+
+export const onAsrError = (callback: (message: string) => void) =>
+  listen<string>("patter://asr_error", event => callback(event.payload));
+
+export function getLlmConnection() {
+  return invoke<LlmConnection | null>("get_llm_connection");
+}
+
+export async function saveLlmConnection(baseUrl: string, model: string, apiKey: string, keepKey: boolean) {
+  const connection = await invoke<LlmConnection>("save_llm_connection", { baseUrl, model, apiKey, keepKey });
+  window.dispatchEvent(new Event("patter:settings-changed"));
+  return connection;
+}
+
 export function deleteMeeting(id: string) {
   return invoke<boolean>("delete_meeting", { id });
 }
@@ -197,6 +246,10 @@ export function setHudVisible(visible: boolean) {
 
 export function onMeetingState(callback: (state: string) => void) {
   return listen<string>("patter://meeting_state", (event) => callback(event.payload));
+}
+
+export function onMeetingInput(callback: (db: number) => void) {
+  return listen<number>("patter://meeting_input_db", event => callback(event.payload));
 }
 
 export function onLevels(callback: (levels: number[]) => void) {

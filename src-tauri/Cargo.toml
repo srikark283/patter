@@ -12,13 +12,13 @@ cpal = "0.15"
 rodio = { version = "0.20.1", default-features = false, features = ["wav"] }
 whisper-rs = "0.14"
 anyhow = "1"
-tauri = { version = "2.11.5", features = ["tray-icon", "image", "image-png"] }
+tauri = { version = "2.11.5", features = ["tray-icon", "image", "image-png", "protocol-asset"] }
 tauri-plugin-global-shortcut = "2.3.2"
 arboard = "3.6.1"
 enigo = "0.6.1"
 rustfft = "6.2"
 sherpa-onnx = "1.13.4"
-reqwest = { version = "0.12", features = ["stream", "blocking", "json"] }
+reqwest = { version = "0.12", features = ["stream", "blocking", "json", "multipart"] }
 sha2 = "0.10"
 futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }

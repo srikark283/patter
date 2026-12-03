@@ -8,6 +8,8 @@ mod diarize;
 mod dictionary;
 mod learn;
 mod meeting;
+mod meeting_audio;
+mod compatible_llm;
 mod models;
 mod ollama;
 mod inference;
@@ -245,7 +247,7 @@ fn main() {
             let auto_update = settings.auto_update;
 
             let app_state = AppState {
-                captured: Arc::new(Mutex::new(Vec::new())),
+                captured: Mutex::new(None),
                 audio_tx: tx,
                 device_config: shared_config.clone(),
                 is_recording: Arc::new(AtomicBool::new(false)),
@@ -253,13 +255,15 @@ fn main() {
                 output_target: Arc::new(Mutex::new(None)),
                 frontmost_app: Arc::new(Mutex::new(None)),
                 command_selection: Arc::new(Mutex::new(None)),
-                meeting_captured: Arc::new(Mutex::new(Vec::new())),
+                meeting_captured: Mutex::new(None),
                 meeting_file: Arc::new(Mutex::new(None)),
                 is_meeting_recording: Arc::new(AtomicBool::new(false)),
                 meeting_start_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 meeting_session_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 dictation_session_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 engine: Arc::new(Mutex::new(initial_engine)),
+                dictation_asr: Mutex::new(None),
+                meeting_asr: Mutex::new(Ok(None)),
                 active_engine_id: Arc::new(Mutex::new(initial_engine_id)),
                 model_manager,
                 settings: Arc::new(Mutex::new(settings)),
@@ -674,11 +678,19 @@ fn main() {
             commands::is_meeting_recording,
             commands::get_meeting_start_ms,
             commands::get_meetings,
+            commands::get_meeting_recording_path,
+            commands::export_meeting_recording,
+            commands::get_llm_connection,
+            commands::get_asr_connection,
+            commands::save_asr_connection,
+            commands::test_asr_connection,
+            commands::save_llm_connection,
             commands::get_ollama_embedding,
             commands::delete_meeting,
             commands::update_meeting,
             commands::update_meeting_action_items,
             commands::regenerate_meeting_summary,
+            commands::retry_meeting_transcription,
             commands::accessibility_trusted,
             commands::open_accessibility_settings,
             commands::request_accessibility_permission,

@@ -1,22 +1,22 @@
 # Patter
 
-Local-first, context-aware dictation for macOS and Windows. Speak naturally — Patter transcribes, cleans up, and pastes the text into whatever app you're using. Everything runs on-device: transcription, LLM cleanup, meeting notes, and memory. Nothing is uploaded anywhere.
+Local-first, context-aware dictation for macOS and Windows. Speak naturally — Patter transcribes, cleans up, and pastes the text into whatever app you're using. Transcription, cleanup, meeting notes, and memory run locally by default. Desktop users can opt into their own speech or LLM providers.
 
 ## Features
 
 ### Dictation
 - **On-device transcription** — Whisper (OpenAI) and Parakeet (Nvidia), Metal/GPU-accelerated. Six models from 78 MB to 1.6 GB; pick fast or accurate per your hardware.
-- **AI cleanup** — Built-in Patter models on Apple Silicon, or a local Ollama model, cleans up dictation before the text is typed. Silence and noise trimmed by on-device VAD (Silero) first.
+- **AI cleanup** — Built-in Patter models on Apple Silicon, local Ollama, or an optional OpenAI-compatible LLM clean up dictation before the text is typed. Silence and noise trimmed by on-device VAD (Silero) first.
 - **App-aware profiles** — Patter knows which app is frontmost and applies per-app cleanup rules (casual for Slack, technical-content preservation for code editors, formal for Mail, and so on).
 - **Push-to-talk or toggle** — hold the hotkey to record and release to transcribe, or press once to start/stop. Works with modifier-only keys (e.g. right Option) or full combos.
 - **Two output modes** — instant paste (clipboard + simulated paste) or simulated typing (keystroke-by-keystroke, for remote desktops).
 - **Command mode** — select text anywhere, then either press a separate hotkey or just open your normal dictation with a trigger phrase ("Patter, make this formal"), and say what to do with it ("make this formal", "turn this into bullet points", "make this idiomatic"). The local model rewrites the selection in place. With nothing selected, it writes what you asked for instead.
 
 ### Meetings
-- Record a meeting from your mic; stop to get a transcript, minutes, decisions, and action items — generated locally by Ollama.
+- Record a meeting from your microphone. Stop to save the audio locally and generate a transcript. Use Ollama or a custom LLM to generate minutes, decisions, and action items.
 - Optional speaker diarization ("Speaker 1: ...") via on-device models.
 - Independent, customizable hotkey to start/stop meeting recording — separate from the dictation hotkey.
-- Cancel a recording or an in-progress transcription/summarization at any point, from the HUD or the Meetings page.
+- Discard an active capture or cancel processing and keep the stopped recording. Expand a saved meeting to listen, jump to speaker timestamps, or export a WAV. JSON backups include meeting text. Export WAV files separately.
 - Meeting audio is streamed to disk during capture (not held in RAM), so long meetings don't balloon memory.
 
 ### Personalization
@@ -63,10 +63,14 @@ Onboarding walks you through mic permission, Accessibility (needed for automatic
 ## How it works
 
 1. Press your hotkey (anywhere on the desktop) and speak.
-2. Release (or press again): Whisper or Parakeet transcribes on your GPU, then your selected cleanup model polishes the result. Ollama can also use your memory and the active app's profile.
+2. Release (or press again): Your selected speech model transcribes the audio, then your selected cleanup model polishes the text. Ollama can also use your memory and the active app's profile.
 3. Finished text lands at your cursor. Every dictation is saved to History, editable and searchable.
 
-Meetings follow the same local pipeline — record, then transcribe → (optionally) diarize → summarize, all on-device.
+Meetings record from the selected microphone. Patter transcribes locally by default and supports optional speaker detection. Meeting notes use the selected notes provider.
+
+To use your own speech-to-text model, open **Speech Models → Set up provider**. Enter an OpenAI-compatible Audio Transcriptions base URL, the speech model ID, and an API key if required. For ElevenLabs, choose **Use ElevenLabs Scribe v3 settings** and enter an ElevenLabs API key with Speech to Text access. **Test connection** sends one second of synthetic silence. Choose **Use for dictation** to activate it for dictation, or choose the provider separately under **Meetings → Meeting speech model**. The custom provider receives audio. Meeting audio is saved on-device. Under **Speaker labels**, choose **From speech provider** for models that return structured speaker turns, such as VibeVoice, or **On-device** to label speakers before transcription. Choose **Re-transcribe** on a saved meeting to try the current meeting model on the same audio. Existing notes are kept. For oMLX with a supported model such as VibeVoice, choose **Provider (diarized JSON)** to request speaker IDs and timestamps explicitly.
+
+To use your own LLM, open **Intelligence → Custom LLM**, enter the OpenAI-compatible base URL and model ID, and save the connection with a key if the endpoint requires one. Enable it separately for dictation cleanup or meeting notes. Those LLM features send text to the configured endpoint. Credentials are saved in Patter’s private app-data directory and are excluded from JSON exports.
 
 ## Development
 
@@ -128,14 +132,14 @@ the difference. Note hardware, selected models, whisper mode, and silence trimmi
 
 - **Core**: Rust (Tauri) for audio capture (`cpal`), global hotkeys and keyboard/accessibility APIs (a local `rdev` fork plus `enigo`), and local transcription (`whisper-rs`, `sherpa-onnx` for Parakeet and diarization).
 - **Frontend**: React + Vite + Tailwind for the dashboard and the floating HUD, communicating with the Rust backend over Tauri's IPC.
-- **LLM pipeline**: built-in MLX Patter models for English dictation cleanup on Apple Silicon; Ollama for general cleanup, meeting summaries, commands, and memory embeddings. No cloud APIs, no accounts.
+- **LLM pipeline**: built-in MLX Patter models for English dictation cleanup on Apple Silicon; Ollama for general cleanup, meeting summaries, commands, and memory embeddings. OpenAI-compatible chat completions are optional for cleanup and meeting notes.
 
 ### Built-in cleanup (Apple Silicon)
 
 Choose **Intelligence → Dictation → patter-1-nano or patter-1-mini**.
 Both accept app-profile instructions for English cleanup on Apple Silicon with
 macOS 14 or newer. Cleanup also runs in code editors and terminals; app-profile instructions guide formatting and preservation of technical content. Personal memory,
-meeting notes, voice commands, and embeddings continue to use Ollama.
+voice commands and embeddings use Ollama. Meeting notes can use Ollama or the custom LLM.
 
 Nano downloads pinned, checksum-verified weights. Mini downloads its pinned 4-bit MLX release from GitHub. See
 [native integration](native/patter-intelligence/MINI.md) for setup and release details.

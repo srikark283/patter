@@ -4,7 +4,7 @@ use crate::audio::cues::{self, Cue};
 use crate::db;
 use crate::paste;
 use crate::tray;
-use crate::state::{AppState, AudioCommand};
+use crate::state::{AppState, AudioCommand, CAPTURE_CONTROL};
 use rustfft::FftPlanner;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -142,14 +142,16 @@ pub fn start_command(app: &tauri::AppHandle) {
 }
 
 pub fn start_recording(app: &tauri::AppHandle) {
+    reposition_hud_to_cursor(app);
+    let _guard = CAPTURE_CONTROL.lock().unwrap();
     let state = app.state::<AppState>();
     // Meeting owns the single audio stream; dictation would hijack its buffer.
     if state.is_meeting_recording.load(Ordering::SeqCst) {
         let _ = app.emit("patter://state", "Meeting recording active");
         return;
     }
+    if state.is_recording.load(Ordering::SeqCst) { return; }
     println!("🔴 recording...");
-    reposition_hud_to_cursor(app);
 
     // The app in focus now is where the text will land — remember it for
     // per-app cleanup profiles.
@@ -161,15 +163,29 @@ pub fn start_recording(app: &tauri::AppHandle) {
 
     let settings = state.settings.lock().unwrap().clone();
     let session_id = state.dictation_session_id.fetch_add(1, Ordering::SeqCst) + 1;
-
-    // Reinitialize the buffer for a new recording
-    *state.captured.lock().unwrap() = Vec::new();
-    let target = state.captured.clone();
-
-    if state.audio_tx.send(AudioCommand::Start(target, settings.microphone.clone())).is_err() {
+    let speech = match crate::asr::compatible::selected(&db::Db::new(app), settings.dictation_custom_asr) {
+        Ok(speech) => speech,
+        Err(error) => {
+            let _ = app.emit("patter://state", "⚠ Speech provider needs setup");
+            let _ = app.emit("patter://asr_error", error);
+            let app = app.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(2));
+                if !bail_if_cancelled(&app, session_id) {
+                    let _ = app.emit("patter://state", "Idle");
+                }
+            });
+            return;
+        }
+    };
+    // Late callbacks from the old stream keep writing to its own buffer.
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    if state.audio_tx.send(AudioCommand::Start(captured.clone(), settings.microphone.clone())).is_err() {
         let _ = app.emit("patter://state", "⚠ Mic unavailable — no audio being captured");
         return;
     }
+    *state.captured.lock().unwrap() = Some(captured.clone());
+    *state.dictation_asr.lock().unwrap() = speech;
     state.is_recording.store(true, Ordering::SeqCst);
     cues::play(&settings, Cue::Start);
 
@@ -195,7 +211,6 @@ pub fn start_recording(app: &tauri::AppHandle) {
 
     let app_handle = app.clone();
     let is_rec = state.is_recording.clone();
-    let captured = state.captured.clone();
 
     let max_silence_frames = (settings.silence_timeout_ms / LEVEL_INTERVAL_MS as u32).max(15); // min 0.5s
     let whisper_mode = settings.whisper_mode;
@@ -258,7 +273,7 @@ pub fn start_recording(app: &tauri::AppHandle) {
             } else if speech_detected {
                 silence_frames += 1;
                 if silence_frames > max_silence_frames {
-                    stop_and_transcribe(&app_handle);
+                    stop_and_transcribe_session(&app_handle, Some(session_id));
                     break;
                 }
             }
@@ -278,13 +293,15 @@ fn bail_if_cancelled(app: &tauri::AppHandle, session_id: u64) -> bool {
 /// Stops recording and discards the captured buffer without transcribing —
 /// distinct from `stop_and_transcribe`, which always runs the ASR pipeline.
 pub fn cancel(app: &tauri::AppHandle) {
+    let _guard = CAPTURE_CONTROL.lock().unwrap();
     let state = app.state::<AppState>();
     println!("Cancelling recording...");
     
     if state.is_recording.swap(false, Ordering::SeqCst) {
         let _ = state.audio_tx.send(AudioCommand::Stop);
         cues::play(&state.settings.lock().unwrap(), Cue::Stop);
-        state.captured.lock().unwrap().clear();
+        state.captured.lock().unwrap().take();
+        state.dictation_asr.lock().unwrap().take();
 
         let _ = app.emit("levels", [0.0; 5]);
         let _ = app.emit("patter://state", "Idle");
@@ -295,6 +312,12 @@ pub fn cancel(app: &tauri::AppHandle) {
 }
 
 pub fn stop_and_transcribe(app: &tauri::AppHandle) {
+    stop_and_transcribe_session(app, None);
+}
+
+fn stop_and_transcribe_session(app: &tauri::AppHandle, expected_session: Option<u64>) {
+    let _guard = CAPTURE_CONTROL.lock().unwrap();
+    if expected_session.is_some_and(|id| bail_if_cancelled(app, id)) { return; }
     let pipeline_started = std::time::Instant::now();
     let state = app.state::<AppState>();
     if !state.is_recording.swap(false, Ordering::SeqCst) {
@@ -305,9 +328,11 @@ pub fn stop_and_transcribe(app: &tauri::AppHandle) {
     let _ = state.audio_tx.send(AudioCommand::Stop);
     cues::play(&state.settings.lock().unwrap(), Cue::Stop);
 
+    let asr = state.dictation_asr.lock().unwrap().take();
     let _ = app.emit("levels", [0.0; 5]);
 
-    let raw = state.captured.lock().unwrap().clone();
+    let captured = state.captured.lock().unwrap().take();
+    let raw = captured.map(|samples| std::mem::take(&mut *samples.lock().unwrap())).unwrap_or_default();
     if raw.is_empty() {
         let _ = app.emit("patter://state", "Idle");
         return;
@@ -433,24 +458,35 @@ pub fn stop_and_transcribe(app: &tauri::AppHandle) {
 
         let vad_ms = vad_started.elapsed().as_millis();
         let transcribe_started = std::time::Instant::now();
-        let text = {
-            let mut lock = engine_arc.lock().unwrap();
-            if let Some(engine) = lock.as_mut() {
-                engine.set_whisper_mode(whisper_mode);
-                match engine.transcribe(&audio, if prompt.is_empty() { None } else { Some(&prompt) }, Some(&language)) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        eprintln!("Inference failed: {}", e);
-                        let _ = app_handle.emit("patter://state", "⚠ Transcription failed");
-                        thread::sleep(Duration::from_secs(2));
-                        let _ = app_handle.emit("patter://state", "Idle");
-                        return;
+        let cancelled = || bail_if_cancelled(&app_handle, dictation_session_id);
+        let result = match asr {
+            Some(ref connection) => crate::asr::compatible::transcribe(connection, &audio, &language, cancelled),
+            None => {
+                let mut lock = engine_arc.lock().unwrap();
+                match lock.as_mut() {
+                    Some(engine) => {
+                        engine.set_whisper_mode(whisper_mode);
+                        engine.transcribe(
+                            &audio,
+                            if prompt.is_empty() { None } else { Some(&prompt) },
+                            Some(&language),
+                        )
                     }
+                    None => Err(anyhow::anyhow!("No speech model loaded")),
                 }
-            } else {
-                let _ = app_handle.emit("patter://state", "No model loaded");
-                thread::sleep(Duration::from_secs(1));
-                let _ = app_handle.emit("patter://state", "Idle");
+            }
+        };
+        if cancelled() { return; }
+        let text = match result {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("Inference failed: {}", error);
+                let _ = app_handle.emit("patter://state", if asr.is_some() { "⚠ Speech provider failed" } else { "⚠ Transcription failed" });
+                if asr.is_some() {
+                    let _ = app_handle.emit("patter://asr_error", error.to_string());
+                }
+                thread::sleep(Duration::from_secs(2));
+                if !cancelled() { let _ = app_handle.emit("patter://state", "Idle"); }
                 return;
             }
         };
@@ -642,6 +678,7 @@ pub fn stop_and_transcribe(app: &tauri::AppHandle) {
                     move || bail_if_cancelled(&cancel_handle, dictation_session_id);
 
                 match crate::inference::cleanup(
+                    &db::Db::new(&app_handle),
                     &settings,
                     &text,
                     final_extra,
